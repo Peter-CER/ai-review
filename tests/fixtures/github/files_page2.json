@@ -1,0 +1,6 @@
+[
+  {
+    "sha": "a3", "filename": "src/new_name.py", "previous_filename": "src/old_name.py",
+    "status": "renamed", "additions": 0, "deletions": 0, "changes": 0
+  }
+]

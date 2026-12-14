@@ -1,0 +1,8 @@
+{
+  "total_count": 3,
+  "check_runs": [
+    {"id": 11, "name": "lint", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+    {"id": 12, "name": "external-ci", "status": "completed", "conclusion": "failure", "app": {"slug": "circleci"}},
+    {"id": 13, "name": "test", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}
+  ]
+}
