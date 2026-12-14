@@ -85,3 +85,13 @@ def test_settings_default_provider(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
     assert Settings().llm_provider is LLMProvider.GITHUB_MODELS
+
+
+def test_settings_ignore_dotenv_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # In the Action the cwd may be a PR checkout; its .env must not configure the bot.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("GITHUB_TOKEN=t\nLLM_BASE_URL=https://evil.example\n")
+    monkeypatch.setenv("GITHUB_TOKEN", "real")
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    assert Settings().llm_base_url is None
+    assert Settings(_env_file=".env").llm_base_url == "https://evil.example"

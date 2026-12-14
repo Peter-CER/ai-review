@@ -21,9 +21,13 @@ class LLMProvider(StrEnum):
 
 
 class Settings(BaseSettings):
-    """Process settings read from environment variables (and `.env` for local runs)."""
+    """Process settings read from environment variables.
 
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    No `.env` by default: in the Action the working directory may hold PR-controlled files.
+    The local `review` command opts in with `Settings(_env_file=".env")`.
+    """
+
+    model_config = SettingsConfigDict(extra="ignore")
 
     github_token: SecretStr
     bot_login: str | None = None

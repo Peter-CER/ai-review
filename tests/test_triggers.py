@@ -275,6 +275,18 @@ def test_reviewer_mode_needs_known_bot_login() -> None:
     assert decide("pull_request", payload, DEFAULTS, None) is None
 
 
+@pytest.mark.parametrize("sender", ["Review-Bot", "GitHub-Actions[bot]"])
+def test_bot_logins_compare_case_insensitively(sender: str) -> None:
+    assert (
+        decide("issue_comment", issue_comment("/ai review", sender=sender), DEFAULTS, BOT) is None
+    )
+
+
+def test_reviewer_login_compares_case_insensitively() -> None:
+    payload = pr_event("review_requested", requested_reviewer={"login": "REVIEW-BOT"})
+    assert decide("pull_request", payload, DEFAULTS, BOT) == FullReview(pr_number=PR)
+
+
 def test_actions_bot_ignored_without_bot_login() -> None:
     payload = issue_comment("/ai review", sender="github-actions[bot]")
     assert decide("issue_comment", payload, DEFAULTS, None) is None

@@ -20,7 +20,7 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
   `load_repo_config(text) -> (config, warning)`.
 - `diff.py`: `parse_patch`, `annotate` (commentable/added lines), `render_numbered`.
 - `triggers.py`: `decide(...)`, `parse_command(...)`.
-- Tests: 106 passing; patch fixtures generated with real `git diff` in `tests/fixtures/patches/`.
+- Tests: 116 passing; patch fixtures generated with real `git diff` in `tests/fixtures/patches/`.
 
 ## Decisions
 - `Severity.rank`: StrEnum ordering is alphabetical, so filtering/sorting needs an explicit rank.
@@ -31,9 +31,19 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
 - `Fix.comment_id` is the thread root (`in_reply_to_id`), since replies must target the top-level comment.
 - `/ai explain` in a review thread without args targets the comment's `path:line`.
 - Event payloads are validated into private Pydantic models in `triggers.py`; malformed → `None` + log.
+- `Settings` does not read `.env` by default (the Action's cwd may be a PR checkout); the local
+  `review` command opts in with `Settings(_env_file=".env")`.
+- Login comparisons are case-insensitive, like GitHub logins.
+- Patches are split on `\n` only (not `splitlines()`), so form feeds / U+2028 stay inside a line.
+- File paths with control characters are `repr`-escaped in the model's diff view.
+- The numbered view strips trailing whitespace per line; whitespace-only changes are invisible to
+  the model (accepted: no linter-level nitpicks anyway).
 - `ai-reviewer` script entry point is added in phase 3 together with `cli.py`.
 
 ## Open questions
+- Phase 3: catch `DiffParseError` per file in `review.py` and list that file as "not reviewed".
+- Phase 4/5: `Explain.target` is raw comment text; resolve it under the workspace root only.
+- CI actions are tag-pinned; consider pinning to commit SHAs.
 - `Help` has no `reply_to`, so `/ai help` in a review thread answers as a PR comment (per SPEC).
   Revisit in phase 5 if replying in the thread reads better.
 

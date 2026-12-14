@@ -41,7 +41,8 @@ class Hunk(BaseModel, frozen=True):
 def parse_patch(patch: str) -> list[Hunk]:
     """Parse a GitHub file patch into hunks with old/new line numbers."""
     hunks: list[Hunk] = []
-    rows = patch.splitlines()
+    # split("\n"), not splitlines(): code may contain form feeds or U+2028 inside a line.
+    rows = [row.removesuffix("\r") for row in patch.split("\n")]
     i = 0
     while i < len(rows):
         row = rows[i]
@@ -90,6 +91,8 @@ def _line_kind(prefix: str) -> LineKind:
 def annotate(file: FileDiff) -> FileDiff:
     """Return `file` with `commentable_lines` and `added_lines` computed from its patch.
 
+    Raises `DiffParseError` for a malformed patch.
+
     Deleted files and files without a patch (binary, pure rename) have no commentable lines.
     """
     if file.patch is None or file.status is FileStatus.REMOVED:
@@ -110,10 +113,11 @@ def render_numbered(file: FileDiff) -> str:
     """Render a file's diff for the model: new-file line numbers, then the +/-/space marker.
 
     Removed lines have an empty number column because they cannot be commented on.
+    Raises `DiffParseError` for a malformed patch.
     """
-    header = f"### {file.path} ({file.status}"
+    header = f"### {_safe_path(file.path)} ({file.status}"
     if file.previous_path and file.previous_path != file.path:
-        header += f", renamed from {file.previous_path}"
+        header += f", renamed from {_safe_path(file.previous_path)}"
     header += ")"
     if file.patch is None:
         return f"{header}\n(no textual diff: binary file or pure rename)"
@@ -126,3 +130,8 @@ def render_numbered(file: FileDiff) -> str:
             number = "" if line.new_line is None else str(line.new_line)
             out.append(f"{number:>5} {line.kind.value} {line.text}".rstrip())
     return "\n".join(out)
+
+
+def _safe_path(path: str) -> str:
+    """Escape control characters: a crafted filename must not forge lines in the model's view."""
+    return path if path.isprintable() else repr(path)

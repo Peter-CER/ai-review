@@ -35,7 +35,7 @@ class _PullRequest(BaseModel):
 
 class _Issue(BaseModel):
     number: int
-    pull_request: dict[str, Any] | None = None  # present only when the issue is a PR
+    pull_request: object | None = None  # present only when the issue is a PR
 
 
 class _Comment(BaseModel):
@@ -99,7 +99,12 @@ def decide(
 
 def _is_bot(login: str, bot_login: str | None) -> bool:
     # Never react to our own comments or reviews, or we could loop.
-    return login in {ACTIONS_BOT, bot_login}
+    return _same_login(login, ACTIONS_BOT) or _same_login(login, bot_login)
+
+
+def _same_login(a: str, b: str | None) -> bool:
+    # GitHub logins are case-insensitive.
+    return b is not None and a.casefold() == b.casefold()
 
 
 def _on_pull_request(
@@ -113,7 +118,7 @@ def _on_pull_request(
         return FullReview(pr_number=pr.number)
     if event.action == "review_requested":
         reviewer = event.requested_reviewer
-        if triggers.reviewer.enabled and bot_login and reviewer and reviewer.login == bot_login:
+        if triggers.reviewer.enabled and reviewer and _same_login(reviewer.login, bot_login):
             return FullReview(pr_number=pr.number)
         return None
     if event.action == "labeled":
