@@ -4,11 +4,13 @@ import logging
 import tarfile
 import tempfile
 import time
+from collections import deque
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from types import TracebackType
-from typing import IO, Any, Self
+from typing import IO, Any, Literal, Self
 from urllib.parse import quote
 
 import httpx
@@ -23,8 +25,12 @@ MAX_RETRIES = 3
 MAX_RETRY_DELAY_S = 60.0
 MAX_TARBALL_BYTES = 50 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 500 * 1024 * 1024  # guards against a compression bomb
+MAX_TAR_MEMBERS = 100_000
 _ACTIONS_APP = "github-actions"
-_FAILED_CONCLUSIONS = frozenset({"failure", "timed_out"})
+_FAILED_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
+_IDEMPOTENT = frozenset({"GET", "HEAD"})
+
+type Permission = Literal["admin", "write", "read", "none"]
 
 
 class GitHubError(Exception):
@@ -68,7 +74,7 @@ class InlineComment(BaseModel):
     path: str
     line: int
     start_line: int | None = None
-    side: str = "RIGHT"
+    side: Literal["RIGHT"] = "RIGHT"
     body: str
 
 
@@ -124,7 +130,7 @@ class _ApiCheckRun(BaseModel):
 
 
 class _ApiPermission(BaseModel):
-    permission: str
+    permission: Permission
 
 
 class _ApiId(BaseModel):
@@ -203,11 +209,14 @@ class GitHubClient:
         ]
 
     def get_file(self, repo: str, path: str, ref: str) -> str | None:
-        """Raw file content at `ref`, or None if the file does not exist."""
+        """Raw file content at `ref`, or None if the file does not exist.
+
+        Raises `GitHubError` for unsafe paths (absolute, `..`), which could reach other endpoints.
+        """
         try:
             response = self._request(
                 "GET",
-                f"/repos/{repo}/contents/{quote(path)}",
+                f"/repos/{repo}/contents/{_quote_repo_path(path)}",
                 params={"ref": ref},
                 headers={"Accept": "application/vnd.github.raw+json"},
             )
@@ -216,13 +225,19 @@ class GitHubClient:
         return response.text
 
     def download_tarball(
-        self, repo: str, sha: str, dest: Path, *, max_bytes: int = MAX_TARBALL_BYTES
+        self,
+        repo: str,
+        sha: str,
+        dest: Path,
+        *,
+        max_bytes: int = MAX_TARBALL_BYTES,
+        max_extracted: int = MAX_EXTRACTED_BYTES,
     ) -> Path:
         """Download and safely extract the repository at `sha` into `dest`; return the repo root."""
         with tempfile.NamedTemporaryFile(suffix=".tar.gz") as archive:
             self._stream_to(f"/repos/{repo}/tarball/{sha}", archive, max_bytes)
             archive.flush()
-            return _extract_tarball(Path(archive.name), dest)
+            return _extract_tarball(Path(archive.name), dest, max_extracted)
 
     def get_failed_job_log(self, repo: str, sha: str, max_lines: int = 200) -> str | None:
         """Last `max_lines` of the first failed GitHub Actions job for `sha`, or None."""
@@ -243,13 +258,14 @@ class GitHubClient:
         if failed is None:
             return None
         # For GitHub Actions the check run id is the job id.
-        log_text = self._request("GET", f"/repos/{repo}/actions/jobs/{failed.id}/logs").text
-        lines = log_text.splitlines()[-max_lines:]
-        return f"Failed job: {failed.name}\n" + "\n".join(lines)
+        # Logs can be tens of MB: stream them and keep only the tail.
+        with self._stream(f"/repos/{repo}/actions/jobs/{failed.id}/logs") as response:
+            tail = deque(response.iter_lines(), maxlen=max_lines)
+        return f"Failed job: {failed.name}\n" + "\n".join(tail)
 
-    def get_permission(self, repo: str, login: str) -> str:
+    def get_permission(self, repo: str, login: str) -> Permission:
         """The user's repository permission: admin, write, read or none."""
-        path = f"/repos/{repo}/collaborators/{quote(login)}/permission"
+        path = f"/repos/{repo}/collaborators/{quote(login, safe='')}/permission"
         return _parse(_ApiPermission, self._request("GET", path).json()).permission
 
     def get_authenticated_login(self) -> str:
@@ -278,12 +294,12 @@ class GitHubClient:
         return _parse(_ApiId, response.json()).id
 
     def upsert_issue_comment(
-        self, repo: str, number: int, marker: str, body: str, *, author: str | None = None
+        self, repo: str, number: int, marker: str, body: str, *, author: str
     ) -> int:
-        """Update the PR comment containing `marker`, or create one; returns the comment id.
+        """Update `author`'s PR comment containing `marker`, or create one; returns the comment id.
 
-        With `author`, only that user's comments match, so nobody can make the bot edit
-        their comment by pasting the marker.
+        Matching on the author too means nobody can make the bot edit their comment by
+        pasting the marker.
         """
         existing = next(
             (
@@ -291,7 +307,7 @@ class GitHubClient:
                 for c in self._comments(
                     CommentKind.ISSUE, f"/repos/{repo}/issues/{number}/comments"
                 )
-                if marker in c.body and (author is None or c.author.casefold() == author.casefold())
+                if marker in c.body and c.author.casefold() == author.casefold()
             ),
             None,
         )
@@ -334,7 +350,11 @@ class GitHubClient:
         while url is not None:
             response = self._request("GET", url, params=params)
             data = response.json()
-            items = data.get(key, []) if key and isinstance(data, dict) else data
+            if key is not None:
+                if not isinstance(data, dict) or key not in data:
+                    raise GitHubError(f"GET {_path_of(url)}: response has no {key!r}")
+                data = data[key]
+            items = data
             if not isinstance(items, list):
                 raise GitHubError(
                     f"GET {_path_of(url)}: expected a list, got {type(items).__name__}"
@@ -344,20 +364,27 @@ class GitHubClient:
             params = None  # the next link already carries the query
 
     def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
-        """Send a request, retrying 429/5xx/network errors with backoff; map errors."""
+        """Send a request with retries and backoff; map errors.
+
+        Reads retry on 429, 5xx and network errors. Writes retry only when GitHub certainly did
+        not process them (connect errors, 429, 403 with Retry-After): repeating a POST after a
+        502 or read timeout could post the whole review twice.
+        """
         path = _path_of(url)
+        idempotent = method in _IDEMPOTENT
         for attempt in range(MAX_RETRIES + 1):
             last = attempt == MAX_RETRIES
             try:
                 response = self._http.request(method, url, **kwargs)
             except httpx.TransportError as exc:
-                if last:
+                not_sent = isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout)
+                if last or not (idempotent or not_sent):
                     raise GitHubError(
                         f"{method} {path}: network error ({type(exc).__name__})"
                     ) from exc
                 self._wait(attempt, None, method, path, type(exc).__name__)
                 continue
-            if _is_retryable(response) and not last:
+            if _is_retryable(response, idempotent=idempotent) and not last:
                 delay = _retry_after(response)
                 if delay is not None and delay > MAX_RETRY_DELAY_S:
                     break  # too long to wait inside a CI job
@@ -375,19 +402,26 @@ class GitHubClient:
         self._sleep(seconds)
 
     def _stream_to(self, url: str, out: IO[bytes], max_bytes: int) -> None:
-        # No retries: an archive download is one long request, and review.run reports failures.
+        with self._stream(url) as response:
+            size = 0
+            for chunk in response.iter_bytes():
+                size += len(chunk)
+                if size > max_bytes:
+                    raise TarballError(
+                        f"GET {_path_of(url)}: archive larger than {max_bytes} bytes"
+                    )
+                out.write(chunk)
+
+    @contextmanager
+    def _stream(self, url: str) -> Iterator[httpx.Response]:
+        """Stream a GET without retries: a download is one long request; callers report errors."""
         path = _path_of(url)
         try:
             with self._http.stream("GET", url) as response:
                 if response.is_error:
                     response.read()
                     _raise_for_status(response, "GET", path)
-                size = 0
-                for chunk in response.iter_bytes():
-                    size += len(chunk)
-                    if size > max_bytes:
-                        raise TarballError(f"GET {path}: archive larger than {max_bytes} bytes")
-                    out.write(chunk)
+                yield response
         except httpx.TransportError as exc:
             raise GitHubError(f"GET {path}: network error ({type(exc).__name__})") from exc
 
@@ -401,6 +435,13 @@ def _parse[M: BaseModel](model: type[M], data: Any) -> M:
         ) from exc
 
 
+def _quote_repo_path(path: str) -> str:
+    segments = path.split("/")
+    if any(segment in {"", ".", ".."} for segment in segments):
+        raise GitHubError(f"unsafe repository path: {path!r}")
+    return "/".join(quote(segment, safe="") for segment in segments)
+
+
 def _path_of(url: str) -> str:
     # Log and report the path only: query strings of redirect targets can hold signed tokens.
     return httpx.URL(url).path
@@ -410,17 +451,19 @@ def _is_rate_limited(response: httpx.Response) -> bool:
     if response.status_code == 429:
         return True
     return response.status_code == 403 and (
-        response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers
+        response.headers.get("x-ratelimit-remaining") == "0"
+        or "retry-after" in response.headers
+        or "rate limit" in _api_message(response).lower()  # secondary limits
     )
 
 
-def _is_retryable(response: httpx.Response) -> bool:
+def _is_retryable(response: httpx.Response, *, idempotent: bool) -> bool:
     # Primary rate limit (403, remaining 0, no Retry-After) resets in up to an hour: don't wait.
-    return (
-        response.status_code == 429
-        or response.status_code >= 500
-        or (response.status_code == 403 and "retry-after" in response.headers)
-    )
+    if response.status_code == 429:
+        return True
+    if response.status_code == 403:
+        return "retry-after" in response.headers
+    return idempotent and response.status_code >= 500
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -454,22 +497,26 @@ def _api_message(response: httpx.Response) -> str:
     return str(message)[:200] if message else ""
 
 
-def _extract_tarball(archive: Path, dest: Path) -> Path:
+def _extract_tarball(archive: Path, dest: Path, max_extracted: int) -> Path:
     """Extract a GitHub archive into `dest` and return its single top-level directory.
 
     `filter="data"` rejects absolute paths, `..` escapes, links leaving `dest` and device files.
     """
     try:
         with tarfile.open(archive, "r:gz") as tar:
-            members = tar.getmembers()
+            members = []
+            for member in tar:  # iterate, so a header flood fails before it fills memory
+                members.append(member)
+                if len(members) > MAX_TAR_MEMBERS:
+                    raise TarballError(f"archive has more than {MAX_TAR_MEMBERS} entries")
             if any(PurePosixPath(m.name).is_absolute() for m in members):
                 raise TarballError("archive contains absolute paths")
             roots = {PurePosixPath(m.name).parts[0] for m in members if m.name}
             if len(roots) != 1:
                 raise TarballError(f"archive must have one top-level directory, found {len(roots)}")
             total = sum(m.size for m in members if m.isfile())
-            if total > MAX_EXTRACTED_BYTES:
-                raise TarballError(f"archive expands to {total} bytes, limit {MAX_EXTRACTED_BYTES}")
+            if total > max_extracted:
+                raise TarballError(f"archive expands to {total} bytes, limit {max_extracted}")
             tar.extractall(dest, members=members, filter="data")
     except (tarfile.TarError, OSError) as exc:  # FilterError is a TarError
         raise TarballError(f"cannot extract archive: {exc}") from exc

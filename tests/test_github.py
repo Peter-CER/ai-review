@@ -185,7 +185,7 @@ def test_upsert_creates_comment_when_marker_missing(
 ) -> None:
     api.get(f"/repos/{REPO}/issues/7/comments").respond(json=[comment_json(1, "alice", "hi")])
     post = api.post(f"/repos/{REPO}/issues/7/comments").respond(201, json={"id": 77})
-    assert gh.upsert_issue_comment(REPO, 7, MARKER, f"new {MARKER}") == 77
+    assert gh.upsert_issue_comment(REPO, 7, MARKER, f"new {MARKER}", author="review-bot") == 77
     assert json.loads(post.calls.last.request.content) == {"body": f"new {MARKER}"}
 
 
@@ -447,3 +447,151 @@ def test_download_tarball_not_found(
     api.get(TARBALL_URL).respond(404, json={"message": "Not Found"})
     with pytest.raises(NotFoundError):
         gh.download_tarball(REPO, "abc", tmp_path)
+
+
+# --- review fixes: write retries, unsafe paths, rate limits, caps
+
+
+@pytest.mark.parametrize("status", [500, 502])
+def test_writes_are_not_retried_on_server_errors(
+    gh: GitHubClient, api: respx.MockRouter, sleeps: list[float], status: int
+) -> None:
+    # GitHub may have applied the POST already; a retry could duplicate the whole review.
+    route = api.post(f"/repos/{REPO}/pulls/7/reviews").respond(status)
+    with pytest.raises(GitHubError):
+        gh.create_review(REPO, 7, "sha", [], "body")
+    assert route.call_count == 1
+    assert sleeps == []
+
+
+def test_writes_are_not_retried_on_read_timeout(
+    gh: GitHubClient, api: respx.MockRouter, sleeps: list[float]
+) -> None:
+    route = api.post(f"/repos/{REPO}/pulls/7/comments/50/replies").mock(
+        side_effect=httpx.ReadTimeout("slow")
+    )
+    with pytest.raises(GitHubError, match="network error"):
+        gh.reply_to_review_comment(REPO, 7, 50, "done")
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        httpx.ConnectError("refused"),
+        httpx.Response(429, headers={"Retry-After": "1"}),
+        httpx.Response(403, headers={"Retry-After": "1"}),
+    ],
+    ids=["connect-error", "429", "403-retry-after"],
+)
+def test_writes_are_retried_when_not_processed(
+    gh: GitHubClient, api: respx.MockRouter, first: httpx.Response | Exception
+) -> None:
+    route = api.post(f"/repos/{REPO}/pulls/7/reviews").mock(
+        side_effect=[first, httpx.Response(200, json={"id": 1})]
+    )
+    assert gh.create_review(REPO, 7, "sha", [], "body") == 1
+    assert route.call_count == 2
+
+
+def test_http_date_retry_after_falls_back_to_backoff(
+    gh: GitHubClient, api: respx.MockRouter, sleeps: list[float]
+) -> None:
+    api.get("/user").mock(
+        side_effect=[
+            httpx.Response(503, headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}),
+            httpx.Response(200, json={"login": "x"}),
+        ]
+    )
+    gh.get_authenticated_login()
+    assert sleeps == [1.0]
+
+
+def test_secondary_rate_limit_without_headers_is_rate_limit_error(
+    gh: GitHubClient, api: respx.MockRouter
+) -> None:
+    api.get("/user").respond(403, json={"message": "You have exceeded a secondary rate limit."})
+    with pytest.raises(RateLimitError):
+        gh.get_authenticated_login()
+
+
+def test_permission_403_is_plain_github_error(gh: GitHubClient, api: respx.MockRouter) -> None:
+    api.get("/user").respond(403, json={"message": "Resource not accessible by integration"})
+    with pytest.raises(GitHubError) as info:
+        gh.get_authenticated_login()
+    assert type(info.value) is GitHubError
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["../../other/private/contents/x", "/etc/passwd", "a//b", "a/./b", "docs/..", ""],
+)
+def test_get_file_rejects_unsafe_paths(gh: GitHubClient, api: respx.MockRouter, path: str) -> None:
+    with pytest.raises(GitHubError, match="unsafe repository path"):
+        gh.get_file(REPO, path, "main")
+    assert not api.calls
+
+
+def test_get_file_quotes_special_characters(gh: GitHubClient, api: respx.MockRouter) -> None:
+    route = api.get(f"/repos/{REPO}/contents/dir/a%20b%3Fc.py").respond(text="x")
+    assert gh.get_file(REPO, "dir/a b?c.py", "main") == "x"
+    assert route.called
+
+
+def test_get_permission_rejects_unknown_value(gh: GitHubClient, api: respx.MockRouter) -> None:
+    api.get(f"/repos/{REPO}/collaborators/alice/permission").respond(json={"permission": "god"})
+    with pytest.raises(GitHubError, match="unexpected GitHub response"):
+        gh.get_permission(REPO, "alice")
+
+
+def test_pagination_requires_wrapping_key(gh: GitHubClient, api: respx.MockRouter) -> None:
+    # A changed payload must not look like "no failed checks".
+    api.get(f"/repos/{REPO}/commits/abc/check-runs").respond(json={"total_count": 0})
+    with pytest.raises(GitHubError, match="check_runs"):
+        gh.get_failed_job_log(REPO, "abc")
+
+
+def test_failed_job_log_includes_startup_failures(gh: GitHubClient, api: respx.MockRouter) -> None:
+    run = {
+        "id": 21,
+        "name": "setup",
+        "conclusion": "startup_failure",
+        "app": {"slug": "github-actions"},
+    }
+    api.get(f"/repos/{REPO}/commits/abc/check-runs").respond(
+        json={"total_count": 1, "check_runs": [run]}
+    )
+    api.get(f"/repos/{REPO}/actions/jobs/21/logs").respond(text="bad workflow")
+    assert gh.get_failed_job_log(REPO, "abc") == "Failed job: setup\nbad workflow"
+
+
+def test_download_tarball_enforces_extracted_size_cap(
+    gh: GitHubClient, api: respx.MockRouter, tmp_path: Path
+) -> None:
+    api.get(TARBALL_URL).respond(content=make_tarball([("root/big.bin", b"\0" * 10_000)]))
+    with pytest.raises(TarballError, match="expands to"):
+        gh.download_tarball(REPO, "abc", tmp_path, max_extracted=1_000)
+    assert not (tmp_path / "root").exists()
+
+
+def test_download_tarball_rejects_escaping_hardlink(
+    gh: GitHubClient, api: respx.MockRouter, tmp_path: Path
+) -> None:
+    link = tarfile.TarInfo("root/link")
+    link.type = tarfile.LNKTYPE
+    link.linkname = "../../../etc/passwd"
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    api.get(TARBALL_URL).respond(content=make_tarball([("root/a.txt", b"a"), link]))
+    with pytest.raises(TarballError):
+        gh.download_tarball(REPO, "abc", dest)
+
+
+def test_download_tarball_server_error_is_not_retried(
+    gh: GitHubClient, api: respx.MockRouter, tmp_path: Path, sleeps: list[float]
+) -> None:
+    route = api.get(TARBALL_URL).respond(502)
+    with pytest.raises(GitHubError):
+        gh.download_tarball(REPO, "abc", tmp_path)
+    assert route.call_count == 1
+    assert sleeps == []
