@@ -34,6 +34,8 @@ packages = ["src/ai_reviewer"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# Markdown code blocks are documentation (spec pseudo-code), not code to format.
+extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "PTH", "N"]
