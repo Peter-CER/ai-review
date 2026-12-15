@@ -1,0 +1,10 @@
+{
+  "number": 7,
+  "title": "Add mean() helper",
+  "body": null,
+  "state": "open",
+  "draft": false,
+  "user": {"login": "alice", "id": 1, "type": "User"},
+  "head": {"ref": "feature/mean", "sha": "headsha000000000000000000000000000000001", "repo": {"full_name": "octo/app"}},
+  "base": {"ref": "main", "sha": "basesha000000000000000000000000000000001", "repo": {"full_name": "octo/app"}}
+}
