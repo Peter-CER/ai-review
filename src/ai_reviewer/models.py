@@ -108,6 +108,7 @@ class Review(BaseModel):
     summary: str
     findings: list[Finding] = []
     complete: bool = True
+    omitted: list[str] = []  # files not (fully) shown to the model: over the token budget
     usage: Usage = Usage()
 
 

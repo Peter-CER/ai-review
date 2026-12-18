@@ -6,8 +6,8 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
 |---|---|---|
 | 1 | Scaffold + core (config, models, diff, triggers, CI) | done |
 | 2 | GitHub connector | done |
-| 3 | MVP review (llm providers, diff-only agent, publish, `review` CLI) | next |
-| 4 | Agentic (tools, workspace, budgets, redaction) | — |
+| 3 | MVP review (llm providers, diff-only agent, publish, `review` CLI) | done |
+| 4 | Agentic (tools, workspace, budgets) | next |
 | 5 | Action + triggers + commands (Docker, action.yml, dedup, explain/fix/help) | — |
 | 6 | Eval + README | — |
 
@@ -29,7 +29,44 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
   404, rate limits, redirects without the token, unsafe tarballs (`..`, absolute, escaping symlinks,
   two roots, hardlinks), size caps, write-retry policy, unsafe `get_file` paths. 179 tests passing.
 
+## Phase 3 — done
+Checked live on PR #3: inline comments and an updated summary, 28 s with `gemini-helium`.
+Inline comments there came from the secret scan; a model finding has only been seen in a dry run.
+
+- `config.py`: `resolve_llm(settings) -> LLMConfig` with one preset per provider; `ConfigError`.
+- `redact.py`: `redact(text)` and `redact_patch(patch) -> (masked patch, secrets in added lines)`.
+- `llm.py`: `LLMClient`, `AnthropicClient`, `OpenAICompatClient`, `LLMError` / `LLMRateLimitError`.
+- `agent.py`: diff-only `run_agent` with `submit_review`, one retry, token budget. `prompts/system.md`.
+- `review.py`: `run`, `review_pull_request` (no writes), `publish`, `render_summary`.
+- `cli.py`: `ai-reviewer review [--dry-run]`.
+
 ## Decisions
+- Default provider is `gemini` (`gemini-helium`, medium reasoning): GitHub Models was retired on 2026-07-30.
+  NVIDIA's free API works through `openai_compat`, but its terms allow testing only.
+- Redaction moved from phase 4 to 3, so unredacted code never reaches an LLM. Own module because the
+  phase 4 tools in `agent.py` need it too and `review.py` already imports `agent.py`.
+- Assistant turns are stored raw and replayed unchanged (Claude thinking blocks, Gemini signatures).
+- Tool choice is never forced: Claude Sonnet 5.5 rejects it. A plain-text answer gets one reminder.
+- LLM retries are left to the SDKs. Gemini: 3 attempts of 50 s; others: 2 of 150 s. The first live post
+  took 12 minutes to fail with 4 attempts of 180 s while the free tier was hanging.
+- `gemini-4-hydrogen` was the first choice but timed out on nearly every call on 2026-12-18, even tiny ones.
+  `gemini-helium` at medium reasoning answered in under 20 s; at its default level it ran out of output.
+- Secrets: one finding per kind and file; generic credentials in test files fall below the default
+  confidence threshold. The first live post made 10 comments about fake secrets in our own tests.
+- LLM errors show only the HTTP status and a hint: provider messages can quote the request.
+- A 422 on the inline review moves all findings to the summary instead of losing them.
+- Suggestions containing `[REDACTED]` are dropped: applying one would overwrite the real code.
+- Comment keys are already written; skipping known ones (dedup) is phase 5, so re-runs repeat comments.
+- Old and new sides of a diff are scanned for secrets separately: in a replaced key, the removed END
+  line would otherwise end the block early and leak the new key.
+- Masking is broader than reporting; letters-only values ("password") are masked, not reported.
+  Pattern-based credential findings get confidence 0.7, known token formats 1.0.
+- The secret scan covers all files and its findings are posted even if the LLM fails.
+- Model text and paths are neutralised in Markdown (markers, @mentions, open fences).
+- The model is told the names of changed files it cannot see (ignored, unreadable, cut): the first live
+  run reported the ignored `uv.lock` as missing.
+- Phase 5 dedup must read only the last `ai-review:key` marker of a comment.
+- Empty environment values count as unset: a copied `.env.example` used to fail validation.
 - `Severity.rank`: StrEnum ordering is alphabetical, so filtering/sorting needs an explicit rank.
 - Diff parsing is driven by hunk counts, not line prefixes: a removed `-- comment` line would
   otherwise look like a `---` file header.
@@ -68,9 +105,10 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
 - `ai-reviewer` script entry point is added in phase 3 together with `cli.py`.
 
 ## Open questions
-- Phase 3: in `cli.py` set the `httpx` logger to WARNING; its INFO lines log full URLs, incl. signed
-  redirect query strings.
-- Phase 3: catch `DiffParseError` per file in `review.py` and list that file as "not reviewed".
+- Gemini's free rate limits are only shown in AI Studio; `max_input_tokens` (100k) is a guess to check.
+- Gemini's `extra_content` thought-signature field is tested with a hand-written reply; the live dry run
+  needed no second turn, so replay against the real API is still unproven.
+- README (phase 6) must state the free tiers' limits, see SPEC §6.1.
 - Phase 4/5: `Explain.target` is raw comment text; resolve it under the workspace root only.
 - CI actions are tag-pinned; consider pinning to commit SHAs.
 - `Help` has no `reply_to`, so `/ai help` in a review thread answers as a PR comment (per SPEC).
@@ -80,5 +118,4 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
   to `github-actions[bot]` when no `bot-login` input is given.
 
 ## Next step
-Phase 3: `llm.py` (3 providers), diff-only agent with `submit_review`, filtering, publishing,
-summary, `review` CLI.
+Phase 4: tools, workspace, budgets.

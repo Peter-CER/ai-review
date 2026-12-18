@@ -17,8 +17,9 @@ This document is the source of truth. Implement it phase by phase (§8); track p
 - Agentic: the model can read whole files, search the repo, read the failed CI log and find tests.
 - Four triggers, each toggled per repository in `.ai-review.yml` (§3).
 - A hand-written GitHub REST connector on `httpx` (no PyGithub).
-- **Free by default**: uses GitHub Models through the workflow's own `GITHUB_TOKEN` — no API key, no cost.
-  Teams can switch to a paid provider (Anthropic, or any OpenAI-compatible API) by adding one secret (§6.1).
+- **Free to try**: the default provider is Google Gemini's free tier, which needs one free API key and no
+  payment details. Teams switch to a paid key or another provider (Anthropic, or any OpenAI-compatible
+  API) with settings only (§6.1). (GitHub Models, the original default, was retired on 2026-07-30.)
 - An evaluation harness that measures recall/precision of *agent* vs *diff-only* (§7).
 - Clean, typed, tested code and a good README.
 
@@ -58,7 +59,8 @@ ai-reviewer/
 │   ├── triggers.py   # GitHub event JSON → Action | None   (pure functions)
 │   ├── github.py     # GitHubClient (httpx): REST calls, pagination, retries, errors
 │   ├── diff.py       # unified-diff parsing, commentable lines, numbered view for the model
-│   ├── llm.py        # LLMClient Protocol + AnthropicClient + OpenAICompatClient (Ollama)
+│   ├── llm.py        # LLMClient Protocol + AnthropicClient + OpenAICompatClient
+│   ├── redact.py     # mask secrets before the LLM; used by review.py and the agent tools
 │   ├── agent.py      # tools + agentic loop + budgets
 │   ├── review.py     # orchestration: filter, redact, dedup, publish, summary
 │   └── prompts/{system.md, explain.md, fix.md}
@@ -85,7 +87,7 @@ on:
   pull_request: { types: [opened, reopened, synchronize, ready_for_review, review_requested, labeled] }
   issue_comment: { types: [created] }
   pull_request_review_comment: { types: [created] }
-permissions: { contents: read, pull-requests: write, issues: write, actions: read, checks: read, models: read }
+permissions: { contents: read, pull-requests: write, issues: write, actions: read, checks: read }
 jobs:
   review:
     runs-on: ubuntu-latest
@@ -93,8 +95,8 @@ jobs:
       - uses: <owner>/ai-reviewer@v1
         with:
           github-token: ${{ secrets.AI_REVIEWER_TOKEN || secrets.GITHUB_TOKEN }}
-          # Default: free GitHub Models via the built-in token — nothing else needed.
-          # Paid provider (optional), e.g. for companies:
+          llm-api-key: ${{ secrets.LLM_API_KEY }}   # default provider: Gemini
+          # Another provider, e.g. for companies:
           # llm-provider: anthropic
           # llm-model: claude-sonnet-5-5
           # llm-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -189,24 +191,29 @@ Two implementations, three providers:
 
 | `LLM_PROVIDER` | Implementation | Base URL / auth | Default model | Use case |
 |---|---|---|---|---|
-| `github_models` **(default)** | `OpenAICompatClient` | `https://models.github.ai/inference`, key = `LLM_API_KEY` or else `GITHUB_TOKEN` | `openai/gpt-4o-mini` | free; in Actions needs only `permissions: models: read` |
+| `gemini` **(default)** | `OpenAICompatClient` | `https://generativelanguage.googleapis.com/v1beta/openai/`, key = `LLM_API_KEY` | `gemini-helium` | free tier for trying out and public code; paid key for teams |
 | `anthropic` | `AnthropicClient` | Anthropic SDK, key = `LLM_API_KEY` | `claude-sonnet-5-5` | paid, best quality, for companies |
-| `openai_compat` | `OpenAICompatClient` | `LLM_BASE_URL` + optional `LLM_API_KEY` | required via `LLM_MODEL` | Ollama (local, free), Gemini free tier, OpenAI, Azure… |
+| `openai_compat` | `OpenAICompatClient` | `LLM_BASE_URL` + optional `LLM_API_KEY` | required via `LLM_MODEL` | Ollama (local, free), Groq, NVIDIA (free for testing only), OpenAI… |
 
-- `github_models` is just `OpenAICompatClient` with a preset base URL — **no separate class**; the preset
-  lives in a small provider table in `cli.py`/`config.py`.
+- `gemini` is just `OpenAICompatClient` with a preset — **no separate class**; the preset table lives in
+  `config.py`.
+- Free tiers have strings attached, which the README must state: Gemini's unpaid terms allow Google to use
+  submitted content to improve its products, forbid confidential data, and require a paid key when offering
+  the app to users in the EEA, Switzerland or the UK. NVIDIA's trial terms forbid production use.
+- Assistant turns are replayed in the provider's raw format: Claude thinking blocks and Gemini thought
+  signatures must come back unchanged. Tool use is never forced (current Claude models reject it).
 - Default model names must be verified against the current provider catalogs during phase 3 and kept
   overridable via `LLM_MODEL` / the `llm-model` input.
-- Context budget: setting `LLM_MAX_INPUT_TOKENS` with a provider default (conservative for `github_models`
-  free tier — check its documented per-request limits; generous for `anthropic`). The agent trims the
+- Context budget: setting `LLM_MAX_INPUT_TOKENS` with a provider default (conservative for
+  `gemini`, whose free tier limits tokens per minute; generous for `anthropic`). The agent trims the
   diff view and tool results to stay under it and tells the model when output was truncated.
-- Rate limits (HTTP 429): retry with backoff up to 3×, then fail gracefully with a clear summary message
+- Rate limits (HTTP 429): retry with backoff (attempts and timeout per provider preset), then fail gracefully with a clear summary message
   ("LLM rate limit reached — try later or configure a paid provider").
 - Fail fast at startup with a clear error if the chosen provider lacks its key/base URL.
 - The summary footer always shows provider + model.
 
-Tests use a scripted `FakeLLM` defined in `tests/`; provider classes are tested with respx (OpenAI-compatible
-HTTP) and a mocked Anthropic client.
+Tests use a scripted `FakeLLM` defined in `tests/`; provider classes are tested through the SDKs'
+own mock transport (both SDKs use `httpx2`, which respx cannot mock).
 
 ### 6.2 Tools (`agent.py`)
 Read-only, operating on the extracted tarball of the PR head (`Workspace` = a directory path).
@@ -257,13 +264,13 @@ Failures (LLM error, budget) → a short "review failed: <reason>" summary, exit
 - `ai-reviewer eval [--mode agent|diff_only] [--case <id>]` — see §7.
 
 Settings (env, `pydantic-settings`, secrets as `SecretStr`): `GITHUB_TOKEN`, `BOT_LOGIN` (optional),
-`LLM_PROVIDER` (github_models|anthropic|openai_compat, default `github_models`), `LLM_MODEL` (optional,
-provider default), `LLM_API_KEY` (optional for github_models), `LLM_BASE_URL` (openai_compat only),
+`LLM_PROVIDER` (gemini|anthropic|openai_compat, default `gemini`), `LLM_MODEL` (optional,
+provider default), `LLM_API_KEY` (optional for openai_compat), `LLM_BASE_URL` (openai_compat only),
 `LLM_MAX_INPUT_TOKENS` (optional). `action.yml` inputs: `github-token`, `llm-provider`, `llm-model`,
-`llm-api-key`, `llm-base-url`, `bot-login`; `llm-api-key` defaults to empty so the built-in token is used.
+`llm-api-key`, `llm-base-url`, `bot-login`.
 
-Local development: a fine-grained PAT with *Models: read* (plus repo access for the test repo) in `.env`
-as `GITHUB_TOKEN` is enough. Never export `ANTHROPIC_API_KEY` in the shell — Claude Code would bill the API
+Local development: `.env` needs `GITHUB_TOKEN` (a fine-grained PAT for the test repo: pull requests and
+issues read/write, contents read) and `LLM_API_KEY`. Never export `ANTHROPIC_API_KEY` in the shell — Claude Code would bill the API
 instead of the developer's subscription; the project uses `LLM_API_KEY` from `.env` only.
 
 ---
@@ -281,7 +288,7 @@ instead of the developer's subscription; the project uses `LLM_API_KEY` from `.e
 - Runs offline (no GitHub), real LLM, manual only (never in CI). `--provider`/`--model` flags; results
   record provider + model. Free-tier rate limits: the runner sleeps between calls, resumes from cached
   per-case results in `eval/results/.cache/`, so a run can be split across days. Optionally compare
-  providers (e.g. github_models vs local Ollama) in the README table.
+  providers (e.g. gemini vs local Ollama) in the README table.
 - Match: same path, |line − expected| ≤ 3, same category.
 - Output `eval/results/<date>.md`: recall, precision, false positives on clean cases, avg tokens,
   avg duration — agent vs diff_only side by side. Latest table goes into README.
@@ -294,8 +301,8 @@ instead of the developer's subscription; the project uses `LLM_API_KEY` from `.e
 |---|---|---|
 | 1 | **Scaffold + core**: uv project, tool config, `ci.yml`, `config.py`, `models.py`, `diff.py`, `triggers.py` | table-driven tests for all trigger rules and diff edge cases |
 | 2 | **GitHub connector** | respx tests for each method incl. pagination, retry, 404, rate limit, safe tarball extraction |
-| 3 | **MVP review**: `llm.py` (all 3 providers, github_models default), diff-only agent with `submit_review`, filtering, publishing, summary, `review` CLI | `ai-reviewer review --repo … --pr …` posts inline comments + summary on a real test PR |
-| 4 | **Agentic**: tools, workspace, budgets, redaction, prompt-injection rules | FakeLLM tests: tool use, invalid submit + retry, budget hit; redaction tests |
+| 3 | **MVP review**: `llm.py` (all 3 providers, gemini default), redaction, diff-only agent with `submit_review`, filtering, publishing, summary, `review` CLI | `ai-reviewer review --repo … --pr …` posts inline comments + summary on a real test PR |
+| 4 | **Agentic**: tools, workspace, budgets, redaction of tool results | FakeLLM tests: tool use, invalid submit + retry, budget hit; redaction tests |
 | 5 | **Action + triggers + commands**: `action` CLI, Dockerfile, `action.yml`, workflow, permissions, dedup, explain/fix/help | all 4 modes verified on a test repo; re-push does not duplicate comments |
 | 6 | **Eval + README** | results table, Mermaid diagram, GIF, config reference, limitations, extensions |
 

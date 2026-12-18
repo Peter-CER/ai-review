@@ -2,6 +2,7 @@
 
 import logging
 from enum import StrEnum
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
@@ -14,8 +15,15 @@ log = logging.getLogger(__name__)
 CONFIG_PATH = ".ai-review.yml"
 
 
+class ConfigError(Exception):
+    """The process settings are incomplete or contradictory."""
+
+
+type ReasoningEffort = Literal["low", "medium", "high"]
+
+
 class LLMProvider(StrEnum):
-    GITHUB_MODELS = "github_models"
+    GEMINI = "gemini"
     ANTHROPIC = "anthropic"
     OPENAI_COMPAT = "openai_compat"
 
@@ -25,17 +33,83 @@ class Settings(BaseSettings):
 
     No `.env` by default: in the Action the working directory may hold PR-controlled files.
     The local `review` command opts in with `Settings(_env_file=".env")`.
+    Empty values count as unset: `.env.example` and Action inputs leave optional ones blank.
     """
 
-    model_config = SettingsConfigDict(extra="ignore")
+    model_config = SettingsConfigDict(extra="ignore", env_ignore_empty=True)
 
     github_token: SecretStr
     bot_login: str | None = None
-    llm_provider: LLMProvider = LLMProvider.GITHUB_MODELS
+    llm_provider: LLMProvider = LLMProvider.GEMINI
     llm_model: str | None = None
     llm_api_key: SecretStr | None = None
     llm_base_url: str | None = None
     llm_max_input_tokens: int | None = Field(default=None, gt=0)
+
+
+class LLMConfig(BaseModel):
+    """Settings for the chosen provider, with its defaults filled in."""
+
+    provider: LLMProvider
+    model: str
+    api_key: SecretStr | None
+    base_url: str | None
+    max_input_tokens: int
+    timeout_s: float = 150.0  # per attempt
+    max_retries: int = 1
+    reasoning_effort: ReasoningEffort | None = None  # None: the API's default
+
+
+class _Preset(BaseModel):
+    model: str | None = None
+    base_url: str | None = None
+    max_input_tokens: int
+    needs_key: bool = True
+    timeout_s: float = 150.0
+    max_retries: int = 1
+    reasoning_effort: ReasoningEffort | None = None
+
+
+_PRESETS = {
+    LLMProvider.GEMINI: _Preset(
+        model="gemini-helium",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        max_input_tokens=100_000,  # far below the context window: free tiers limit tokens/minute
+        # The free tier sometimes hangs while a new request is answered in seconds.
+        timeout_s=50.0,
+        max_retries=2,
+        # At the default level, reasoning used up all output tokens before the review was written.
+        reasoning_effort="medium",
+    ),
+    LLMProvider.ANTHROPIC: _Preset(model="claude-sonnet-5-5", max_input_tokens=150_000),
+    # Local models often have small context windows and need no key.
+    LLMProvider.OPENAI_COMPAT: _Preset(max_input_tokens=24_000, needs_key=False),
+}
+
+
+def resolve_llm(settings: Settings) -> LLMConfig:
+    """Apply provider defaults; raise `ConfigError` if something required is missing."""
+    provider = settings.llm_provider
+    preset = _PRESETS[provider]
+    model = settings.llm_model or preset.model
+    if model is None:
+        raise ConfigError(f"LLM_PROVIDER={provider} needs LLM_MODEL")
+    if preset.needs_key and settings.llm_api_key is None:
+        raise ConfigError(f"LLM_PROVIDER={provider} needs LLM_API_KEY")
+    if provider is LLMProvider.OPENAI_COMPAT and settings.llm_base_url is None:
+        raise ConfigError(f"LLM_PROVIDER={provider} needs LLM_BASE_URL")
+    if provider is not LLMProvider.OPENAI_COMPAT and settings.llm_base_url is not None:
+        raise ConfigError("LLM_BASE_URL only works with LLM_PROVIDER=openai_compat")
+    return LLMConfig(
+        provider=provider,
+        model=model,
+        api_key=settings.llm_api_key,
+        base_url=settings.llm_base_url or preset.base_url,
+        max_input_tokens=settings.llm_max_input_tokens or preset.max_input_tokens,
+        timeout_s=preset.timeout_s,
+        max_retries=preset.max_retries,
+        reasoning_effort=preset.reasoning_effort,
+    )
 
 
 class _Strict(BaseModel):
