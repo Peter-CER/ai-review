@@ -68,6 +68,7 @@ class Comment(BaseModel):
     line: int | None = None  # None if the line is no longer part of the diff
     start_line: int | None = None
     side: Literal["LEFT", "RIGHT"] | None = None  # LEFT: a line of the old file
+    start_side: Literal["LEFT", "RIGHT"] | None = None
     in_reply_to_id: int | None = None
 
 
@@ -125,6 +126,7 @@ class _ApiComment(BaseModel):
     line: int | None = None
     start_line: int | None = None
     side: Literal["LEFT", "RIGHT"] | None = None
+    start_side: Literal["LEFT", "RIGHT"] | None = None
     in_reply_to_id: int | None = None
 
 
@@ -354,6 +356,7 @@ class GitHubClient:
                 line=raw.line,
                 start_line=raw.start_line,
                 side=raw.side,
+                start_side=raw.start_side,
                 in_reply_to_id=raw.in_reply_to_id,
             )
 

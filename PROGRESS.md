@@ -57,7 +57,8 @@ Inline comments there came from the secret scan; a model finding has only been s
 ## Decisions
 - `commands.py` is separate from `review.py`: that one is already over 400 lines.
 - Dedup also matches the same category within 3 lines, because titles vary between runs. A different
-  problem of that category right next to an old comment is therefore only counted in the summary.
+  problem of that category right next to an old comment is therefore only listed in the summary.
+- `/ai explain <path>` works for files matched by `ignore` too: someone asked for that file.
 - `/ai fix` refuses lines that are masked or too long to show in full: its replacement would lose data.
 - A failed or incomplete review is marked as such, so `auto` mode tries that commit again.
 - `tools.py` is separate from `agent.py` (SPEC had one module): together about 450 lines.

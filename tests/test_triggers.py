@@ -46,7 +46,12 @@ def issue_comment(
 
 
 def review_comment(
-    body: str, *, sender: str = USER, action: str = "created", reply_to: int | None = 50
+    body: str,
+    *,
+    sender: str = USER,
+    action: str = "created",
+    reply_to: int | None = 50,
+    side: str = "RIGHT",
 ) -> dict[str, Any]:
     return {
         "action": action,
@@ -57,6 +62,7 @@ def review_comment(
             "body": body,
             "path": "app/db.py",
             "line": 14,
+            "side": side,
             "in_reply_to_id": reply_to,
         },
     }
@@ -235,6 +241,13 @@ CASES: list[tuple[str, str, dict[str, Any], RepoConfig, Action | None]] = [
         review_comment("/ai explain other.py"),
         DEFAULTS,
         Explain(pr_number=PR, target="other.py", reply_to=50),
+    ),
+    (
+        "/ai explain on a deleted line",
+        "pull_request_review_comment",
+        review_comment("/ai explain", side="LEFT"),
+        DEFAULTS,
+        Explain(pr_number=PR, target="app/db.py", reply_to=50),
     ),
     (
         "edited review comment",

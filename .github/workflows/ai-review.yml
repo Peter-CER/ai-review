@@ -20,20 +20,23 @@ jobs:
     # Skip ordinary comments and forks (no secrets there) without starting a container.
     if: >-
       (github.event_name == 'pull_request'
-        && github.event.pull_request.head.repo.full_name == github.repository)
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && (github.event.action != 'labeled' || github.event.label.name == 'ai-review'))
       || (github.event_name == 'issue_comment' && github.event.issue.pull_request
         && startsWith(github.event.comment.body, '/ai'))
       || (github.event_name == 'pull_request_review_comment'
         && startsWith(github.event.comment.body, '/ai'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    concurrency: ai-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.comment.id || 'review' }}
+    concurrency: ai-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.comment.id || github.event.requested_reviewer.login || 'review' }}
     steps:
-      # The bot's own code comes from the default branch: a PR must not change it and read the key.
+      # Run the bot from the default branch, not from the PR's code. (Someone with write access could
+      # still edit this workflow in their branch; forks get no secrets.)
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - uses: ./
         with:
+          github-token: ${{ secrets.AI_REVIEWER_TOKEN || github.token }}
           llm-api-key: ${{ secrets.LLM_API_KEY }}

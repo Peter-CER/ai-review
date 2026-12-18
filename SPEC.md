@@ -109,7 +109,8 @@ Notes:
 - PRs from forks are skipped: GitHub gives their workflows no secrets, and their comments would let the
   bot run on code from outside.
 - This repository's own workflow checks out the default branch and runs the action from there
-  (`uses: ./`), so a PR cannot change the bot and reach the key.
+  (`uses: ./`), so a review never runs the PR's version of the bot. People with write access are trusted:
+  they could edit the workflow file itself in a branch and read the key.
 - `reviewer` mode needs a **machine user account** (e.g. `peter-review-bot`) with a fine-grained PAT stored
   as `AI_REVIEWER_TOKEN`, because `github-actions[bot]` cannot be requested as a reviewer. Other modes work
   with the default `GITHUB_TOKEN`. `bot_login` comes from the action input or is resolved via `GET /user`.
@@ -256,9 +257,10 @@ code unless the change breaks something else; write in the configured language.
    `password=`/`api_key=` literals) from everything sent to the model. A secret in added lines becomes a
    `security/critical` finding created by code, never echoing the value.
 6. Run agent → filter by `min_severity`, `min_confidence`, `max_comments` (severity, then confidence).
-7. Dedup: each comment ends with `<!-- ai-review:key=<sha1(path|category|title)[:10]> category=<c> -->`.
-   Skip a finding if one of the bot's comments on that file has the same key, or the same category within
-   3 lines (the model words titles differently each run). The summary says how many were skipped.
+7. Dedup: each comment ends with `<!-- ai-review:key=<sha1(path|category|title)[:10]> category=<c> severity=<s> -->`.
+   Skip a finding if one of the bot's comments on that file has the same key, or the same category and at
+   least its severity within 3 lines (the model words titles differently each run). For `security` the same
+   key must be within 3 lines too, so a second leaked token is reported. The summary lists what was skipped.
 8. Publish findings on commentable lines in one `create_review`; the rest go to the summary.
 9. Upsert summary (`<!-- ai-review:summary sha=<head> -->`, with ` failed` after the SHA if the review did
    not finish, so that step 3 does not skip the retry): counts by severity, short verdict,

@@ -178,16 +178,20 @@ def explain(
     max_input_tokens: int,
     *,
     excerpt: str = "",
+    not_shown: Sequence[str] = (),
 ) -> str:
     """Explain the change, or the code in `excerpt`, in Markdown. All input is already redacted."""
     system = _prompt("explain.md").substitute(language=_LANGUAGES[config.review.language])
     room = max_input_tokens * CHARS_PER_TOKEN - len(system) - len(excerpt) - RESERVED_CHARS
-    diff, _ = build_user_prompt(pr, files, max_chars=room)
+    diff, omitted = build_user_prompt(pr, files, max_chars=room, not_shown=not_shown)
     if diff is None and not excerpt:
         return "There is nothing to explain: no readable changes fit into the model's input."
     prompt = "\n\n".join(part for part in (diff, excerpt) if part)
     completion = llm.complete(system, [UserMessage(text=prompt)], [], MAX_OUTPUT_TOKENS)
-    return completion.text.strip() or "The model gave no answer. Please try again."
+    answer = completion.text.strip() or "The model gave no answer. Please try again."
+    if missing := len(omitted) + len(not_shown):
+        answer += f"\n\n_Changed files I could not (fully) see: {missing}._"
+    return answer
 
 
 def propose_fix(

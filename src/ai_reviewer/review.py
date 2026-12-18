@@ -55,7 +55,7 @@ class ReviewResult(BaseModel):
     hidden: int = 0  # findings over `max_comments`
     not_reviewed: list[str] = []
     warnings: list[str] = []
-    already_posted: int = 0  # findings that have a comment from an earlier run
+    already_posted: list[Finding] = []  # have a comment from an earlier run
     error: str | None = None  # the LLM failed; `findings` then holds only detected secrets
 
 
@@ -248,9 +248,9 @@ def publish(
             if comment.kind is CommentKind.REVIEW
             and comment.author.casefold() == bot_login.casefold()
         ]
-        new = [finding for finding in inline if not _is_known(finding, known)]
-        result = result.model_copy(update={"already_posted": len(inline) - len(new)})
-        inline = new
+        repeated = [finding for finding in inline if _is_known(finding, known)]
+        inline = [finding for finding in inline if finding not in repeated]
+        result = result.model_copy(update={"already_posted": repeated})
     if inline:
         body = f"AI review: {_count(len(inline), 'inline comment')}. See the summary comment."
         try:
@@ -278,7 +278,12 @@ def render_summary(result: ReviewResult, not_inline: list[Finding], llm_config: 
     if not_inline:
         parts.append(_finding_list(not_inline))
     if result.already_posted:
-        parts.append(f"{_count(result.already_posted, 'finding')} already commented on earlier.")
+        # Listed, not just counted: the match is a guess, and a finding must not vanish.
+        listed = "\n".join(
+            f"- {inline_code(f.path)} line {f.start_line} — {clean_text(f.title)}"
+            for f in result.already_posted
+        )
+        parts.append(f"### Already commented on earlier\n\n{listed}")
     if result.hidden:
         parts.append(f"{_count(result.hidden, 'more finding')} hidden by `max_comments`.")
     if result.not_reviewed:
@@ -321,25 +326,30 @@ def suggestion_block(code: str | None) -> str | None:
     return f"{fence}suggestion\n{code.removesuffix(chr(10))}{newline}{fence}"
 
 
-_KEY_MARKER = re.compile(r"<!-- ai-review:key=(\w+) category=(\w+) -->\s*$")
+_KEY_MARKER = re.compile(r"<!-- ai-review:key=(\w+) category=(\w+) severity=(\w+) -->\s*$")
 
 
 def _is_known(finding: Finding, comments: list[Comment]) -> bool:
     """True if one of the bot's inline `comments` already reports this finding.
 
     The model words the same problem differently each time, so besides the exact key a comment of
-    the same category close by counts too.
+    the same category close by counts too, unless the new finding is more severe.
     """
     for comment in comments:
         marker = _KEY_MARKER.search(comment.body)  # at the end: earlier text is the model's
         if marker is None or comment.path != finding.path:
             continue
-        if marker[1] == finding_key(finding):
+        key, category, severity = marker.groups()
+        first, last = finding.start_line - NEARBY_LINES, finding.end_line + NEARBY_LINES
+        nearby = comment.line is not None and first <= comment.line <= last
+        # Every secret of one kind has the same title: one elsewhere is a new leak.
+        if key == finding_key(finding) and (nearby or finding.category is not Category.SECURITY):
             return True
         if (
-            marker[2] == finding.category
-            and comment.line is not None
-            and finding.start_line - NEARBY_LINES <= comment.line <= finding.end_line + NEARBY_LINES
+            nearby
+            and category == finding.category
+            and severity in set(Severity)
+            and Severity(severity).rank >= finding.severity.rank
         ):
             return True
     return False
@@ -352,7 +362,8 @@ def _inline(finding: Finding) -> InlineComment:
     )
     if block := suggestion_block(finding.suggestion):
         body += f"\n\n{block}"
-    body += f"\n\n<!-- ai-review:key={finding_key(finding)} category={finding.category} -->"
+    body += f"\n\n<!-- ai-review:key={finding_key(finding)} category={finding.category} "
+    body += f"severity={finding.severity} -->"
     multiline = finding.start_line < finding.end_line
     return InlineComment(
         path=finding.path,

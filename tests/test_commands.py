@@ -10,7 +10,7 @@ from ai_reviewer.commands import run_command
 from ai_reviewer.config import LLMConfig, LLMProvider, RepoConfig
 from ai_reviewer.github import GitHubClient
 from ai_reviewer.llm import AssistantMessage, Completion, LLMError, ToolCall, UserMessage
-from ai_reviewer.models import Explain, Fix, Help, PullRequest, Usage
+from ai_reviewer.models import Explain, Fix, PullRequest, Usage
 
 API = "https://api.github.com"
 REPO = "octo/app"
@@ -68,7 +68,7 @@ def fix(arguments: dict[str, Any] | str) -> Completion:
 
 
 def answer(
-    action: Explain | Fix | Help,
+    action: Explain | Fix,
     pr: PullRequest,
     route: respx.Route,
     *script: Completion | Exception,
@@ -84,11 +84,6 @@ def prompt(llm: FakeLLM) -> str:
     message = llm.requests[0][0]
     assert isinstance(message, UserMessage)
     return message.text
-
-
-def test_help_needs_no_model(api: Api, pr: PullRequest) -> None:
-    body, _ = answer(Help(pr_number=7), pr, api.issue)
-    assert "`/ai explain" in body
 
 
 def test_explain_the_whole_pr(api: Api, pr: PullRequest) -> None:
@@ -153,7 +148,14 @@ def test_unusable_fix_has_no_suggestion(
 
 
 @pytest.mark.parametrize(
-    "place", [{"line": None}, {"side": "LEFT"}, {"line": 9}, {"id": 51}, {"path": None}]
+    "place",
+    [
+        {"line": None},
+        {"side": "LEFT"},
+        {"line": 9},
+        {"path": None},
+        {"start_line": 1, "start_side": "LEFT"},
+    ],
 )
 def test_fix_needs_lines_that_still_exist(api: Api, pr: PullRequest, place: dict[str, Any]) -> None:
     api.thread(**place)
@@ -172,3 +174,40 @@ def test_fix_refuses_lines_the_model_cannot_fully_see(api: Api, pr: PullRequest,
 def test_llm_failure_is_reported_in_the_thread(api: Api, pr: PullRequest) -> None:
     body, _ = answer(Fix(pr_number=7, comment_id=50), pr, api.reply, LLMError("down"))
     assert "failed: down" in body
+
+
+def test_fix_in_a_deleted_thread_answers_on_the_pr(api: Api, pr: PullRequest) -> None:
+    api.thread(id=51)
+    api.reply.respond(404)
+    body, _ = answer(Fix(pr_number=7, comment_id=50), pr, api.issue)
+    assert "can't suggest" in body
+
+
+def test_fix_refuses_a_block_too_long_to_show(api: Api, pr: PullRequest) -> None:
+    api.file(("x" * 399 + "\n") * 60)
+    api.thread(start_line=1, line=60)
+    _, llm = answer(Fix(pr_number=7, comment_id=50), pr, api.reply)
+    assert not llm.requests
+
+
+def test_explain_always_shows_the_wanted_line(api: Api, pr: PullRequest) -> None:
+    api.file("".join(f"{n}-{'x' * 390}\n" for n in range(1, 201)))
+    _, llm = answer(Explain(pr_number=7, target="app.py:100"), pr, api.issue, text("ok"))
+    assert "  100 100-x" in prompt(llm)
+
+
+def test_explaining_part_of_a_file_says_so(api: Api, pr: PullRequest) -> None:
+    api.file("x\n" * 1000)
+    body, _ = answer(Explain(pr_number=7, target="app.py"), pr, api.issue, text("ok"))
+    assert "lines 1-401 of 1000" in body
+
+
+def test_explaining_part_of_a_pr_says_so(api: Api, pr: PullRequest) -> None:
+    files = [
+        {"filename": "app.py", "status": "modified", "additions": 1, "patch": PATCH},
+        {"filename": "big.py", "status": "modified", "additions": 9000},
+    ]
+    api.router.get(f"/repos/{REPO}/pulls/7/files").respond(json=files)
+    body, llm = answer(Explain(pr_number=7), pr, api.issue, text("ok"))
+    assert "could not (fully) see: 1" in body
+    assert "big.py" in prompt(llm)

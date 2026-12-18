@@ -1,6 +1,6 @@
 """Decide what to do for a GitHub event: pure functions, no I/O.
 
-Permission checks for commands happen later in `review.run`, because they need the API.
+Permission checks for commands happen later in `cli.py`, because they need the API.
 """
 
 import logging
@@ -44,6 +44,7 @@ class _Comment(BaseModel):
     body: str = ""
     path: str | None = None
     line: int | None = None
+    side: str | None = None  # LEFT: `line` counts in the old file
     in_reply_to_id: int | None = None
 
 
@@ -227,7 +228,8 @@ def _on_review_comment(event: _ReviewCommentEvent, config: RepoConfig) -> Action
 def _comment_location(comment: _Comment) -> str | None:
     if comment.path is None:
         return None
-    return comment.path if comment.line is None else f"{comment.path}:{comment.line}"
+    in_new_file = comment.line is not None and comment.side != "LEFT"
+    return comment.path if not in_new_file else f"{comment.path}:{comment.line}"
 
 
 def parse_command(body: str, prefix: str) -> tuple[str, str] | None:

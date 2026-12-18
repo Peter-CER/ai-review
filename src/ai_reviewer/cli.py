@@ -12,12 +12,13 @@ import typer
 from pydantic import ValidationError
 
 from ai_reviewer import review as reviewer
-from ai_reviewer.commands import run_command
+from ai_reviewer.commands import help_text, run_command
 from ai_reviewer.config import (
     CONFIG_PATH,
     ConfigError,
     LLMConfig,
     LLMProvider,
+    RepoConfig,
     Settings,
     load_repo_config,
     resolve_llm,
@@ -28,7 +29,7 @@ from ai_reviewer.llm import (
     LLMClient,
     OpenAICompatClient,
 )
-from ai_reviewer.models import FullReview
+from ai_reviewer.models import Action, FullReview, Help, PullRequest
 from ai_reviewer.triggers import ACTIONS_BOT, decide, read_event
 
 log = logging.getLogger(__name__)
@@ -109,21 +110,50 @@ def _handle_event(settings: Settings) -> None:
         if todo is None:
             log.info("nothing to do for this event")
             return
-        if event.comment_id is not None:
-            permission = gh.get_permission(event.repo, event.author)
-            if permission not in {"admin", "write"}:
-                log.info("ignoring a command from someone with %s permission", permission)
+        if event.comment_id is None:
+            if event.auto and reviewer.already_reviewed(event.repo, pr, gh, bot_login):
+                log.info("this commit was already reviewed")
                 return
-            gh.add_reaction(event.repo, event.comment_id, event.comment_kind, "eyes")
-        if event.auto and reviewer.already_reviewed(event.repo, pr, gh, bot_login):
-            log.info("this commit was already reviewed")
+            _run(todo, event.repo, pr, config, gh, settings, bot_login)
             return
-        llm_config = resolve_llm(settings)
-        llm = build_llm(llm_config)
-        if isinstance(todo, FullReview):
-            reviewer.run(event.repo, event.pr_number, gh, llm, llm_config, bot_login)
-        else:
-            run_command(todo, event.repo, pr, config, gh, llm, llm_config)
+        permission = gh.get_permission(event.repo, event.author)
+        if permission not in {"admin", "write"}:
+            log.info("ignoring a command from someone with %s permission", permission)
+            return
+        try:
+            gh.add_reaction(event.repo, event.comment_id, event.comment_kind, "eyes")
+        except GitHubError as exc:
+            log.warning("cannot add a reaction: %s", exc)
+        try:
+            _run(todo, event.repo, pr, config, gh, settings, bot_login)
+        except (ConfigError, GitHubError) as exc:
+            # Someone is waiting for an answer and won't look at the workflow run.
+            text = f"Sorry, that failed: {reviewer.clean_text(str(exc))}"
+            try:
+                gh.create_issue_comment(event.repo, pr.number, text)
+            except GitHubError as comment_exc:
+                log.warning("cannot report the failure: %s", comment_exc)
+            raise
+
+
+def _run(
+    todo: Action,
+    repo: str,
+    pr: PullRequest,
+    config: RepoConfig,
+    gh: GitHubClient,
+    settings: Settings,
+    bot_login: str,
+) -> None:
+    if isinstance(todo, Help):  # needs no model, so it works without a key
+        gh.create_issue_comment(repo, pr.number, help_text(config.triggers.command.prefix))
+        return
+    llm_config = resolve_llm(settings)
+    llm = build_llm(llm_config)
+    if isinstance(todo, FullReview):
+        reviewer.run(repo, pr.number, gh, llm, llm_config, bot_login)
+    else:
+        run_command(todo, repo, pr, config, gh, llm, llm_config)
 
 
 def _find_login(gh: GitHubClient) -> str:

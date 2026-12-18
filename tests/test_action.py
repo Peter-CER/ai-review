@@ -98,7 +98,8 @@ def test_review_command(run: Run) -> None:
     assert b"Looks fine." in run.post.calls.last.request.content
 
 
-def test_help_command(run: Run) -> None:
+def test_help_works_without_a_key(run: Run) -> None:
+    run.patch.setenv("LLM_API_KEY", "")
     assert run.comment("/ai help").exit_code == 0
     assert b"AI review commands" in run.post.calls.last.request.content
 
@@ -152,6 +153,19 @@ def test_missing_key_fails_the_run_with_a_reason(run: Run) -> None:
     assert result.exit_code == 1
     assert result.output.count("::error") == 1
     assert "LLM_API_KEY" in result.output
+    assert b"LLM_API_KEY" in run.post.calls.last.request.content
+
+
+def test_a_failed_reaction_does_not_stop_the_command(run: Run) -> None:
+    run.eyes.respond(403)
+    assert run.comment("/ai review").exit_code == 0
+    assert b"Looks fine." in run.post.calls.last.request.content
+
+
+def test_github_errors_are_reported_on_the_pr(run: Run) -> None:
+    run.router.get("/repos/octo/app/pulls/7/files").respond(403)
+    assert run.comment("/ai review").exit_code == 1
+    assert b"that failed" in run.post.calls.last.request.content
 
 
 def test_env_file_of_the_checkout_is_not_read(run: Run) -> None:
