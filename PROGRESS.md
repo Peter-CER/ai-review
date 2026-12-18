@@ -8,8 +8,8 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
 | 2 | GitHub connector | done |
 | 3 | MVP review (llm providers, diff-only agent, publish, `review` CLI) | done |
 | 4 | Agentic (tools, workspace, budgets) | done |
-| 5 | Action + triggers + commands (Docker, action.yml, dedup, explain/fix/help) | live test pending |
-| 6 | Eval + README | — |
+| 5 | Action + triggers + commands (Docker, action.yml, dedup, explain/fix/help) | done |
+| 6 | Eval + README | next |
 
 ## Phase 1 — done
 - `pyproject.toml` (hatchling, src layout, ruff 100 cols, mypy strict + pydantic plugin), `uv.lock`,
@@ -48,7 +48,12 @@ Inline comments there came from the secret scan; a model finding has only been s
 - Live dry runs on PR #3: 4 tool calls, 137k tokens, 27 s; diff-only 41k tokens, 25 s. Same findings, so
   the benefit of tools is unproven until the phase 6 eval.
 
-## Phase 5 — code done, live test pending
+## Phase 5 — done
+Checked live on PR #1 of `Peter-CER/ai-review-test` (private; 4 planted bugs, all found, 12 s):
+auto, `/ai review`, `/ai explain`, `/ai fix`, `/ai help`; a push repeated no comment; a reviewed commit was
+skipped and a failed one retried. The label started a review, but that run hit Gemini's rate limit.
+Not tested live: `reviewer` mode (needs a second GitHub account), forks, users without write access.
+
 - `cli.py action`: event → fork check → config from the base branch → `decide` → permission → 👀 → run.
 - `commands.py`: explain, fix, help. `triggers.read_event`: which PR and comment an event is about.
 - `review.py`: skips findings that already have a comment; `auto` skips commits already reviewed.
@@ -136,9 +141,11 @@ Inline comments there came from the secret scan; a model finding has only been s
 
 ## Open questions
 - Gemini's free rate limits are only shown in AI Studio; `max_input_tokens` (100k) is a guess to check.
+- Several reviews within a minute hit the free rate limit, and the SDK's retries give up after about 2 s.
+  Consider waiting longer on a 429. A failed re-run also replaces the summary of an earlier good review.
 - README (phase 6) must state the free tiers' limits, see SPEC §6.1.
 - CI actions are tag-pinned; consider pinning to commit SHAs.
 - `Help` has no `reply_to`, so `/ai help` in a review thread answers as a PR comment (per SPEC).
 
 ## Next step
-Live test of every mode in `Peter-CER/ai-review-test`, then phase 6.
+Phase 6: eval and README.
