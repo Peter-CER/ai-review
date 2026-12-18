@@ -61,9 +61,11 @@ ai-reviewer/
 │   ├── diff.py       # unified-diff parsing, commentable lines, numbered view for the model
 │   ├── llm.py        # LLMClient Protocol + AnthropicClient + OpenAICompatClient
 │   ├── redact.py     # mask secrets before the LLM; used by review.py and the agent tools
-│   ├── agent.py      # tools + agentic loop + budgets
+│   ├── agent.py      # agentic loop + budgets
+│   ├── tools.py      # read-only tools over the extracted repository
+│   ├── search_worker.py  # regex search in a child process that can be killed
 │   ├── review.py     # orchestration: filter, redact, dedup, publish, summary
-│   └── prompts/{system.md, explain.md, fix.md}
+│   └── prompts/{system.md, tools.md, explain.md, fix.md}
 ├── tests/{test_*.py, fixtures/}
 └── eval/{cases/, results/}
 ```
@@ -215,7 +217,7 @@ Two implementations, three providers:
 Tests use a scripted `FakeLLM` defined in `tests/`; provider classes are tested through the SDKs'
 own mock transport (both SDKs use `httpx2`, which respx cannot mock).
 
-### 6.2 Tools (`agent.py`)
+### 6.2 Tools (`tools.py`) and loop (`agent.py`)
 Read-only, operating on the extracted tarball of the PR head (`Workspace` = a directory path).
 Input schemas are Pydantic models; their JSON schema is sent to the LLM.
 
@@ -259,8 +261,8 @@ Failures (LLM error, budget) → a short "review failed: <reason>" summary, exit
 
 ### 6.4 CLI (`cli.py`, typer) — the composition root
 - `ai-reviewer action` — reads `GITHUB_EVENT_NAME` + `GITHUB_EVENT_PATH`, runs `decide` → `run`.
-- `ai-reviewer review --repo owner/name --pr 12 [--dry-run]` — local development against a real PR;
-  `--dry-run` prints findings instead of posting.
+- `ai-reviewer review --repo owner/name --pr 12 [--dry-run] [--diff-only]` — local development against a
+  real PR; `--dry-run` prints findings instead of posting, `--diff-only` gives the model no tools.
 - `ai-reviewer eval [--mode agent|diff_only] [--case <id>]` — see §7.
 
 Settings (env, `pydantic-settings`, secrets as `SecretStr`): `GITHUB_TOKEN`, `BOT_LOGIN` (optional),

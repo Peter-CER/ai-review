@@ -1,4 +1,4 @@
-"""Ask the model for a review. Diff-only for now: the single tool is `submit_review`."""
+"""The review loop: the model may use tools to look around, then calls `submit_review`."""
 
 import logging
 import time
@@ -14,24 +14,33 @@ from ai_reviewer.llm import (
     Completion,
     LLMClient,
     Message,
+    ToolCall,
     ToolMessage,
     ToolResult,
     ToolSpec,
     UserMessage,
 )
 from ai_reviewer.models import FileDiff, Finding, PullRequest, Review, Usage
+from ai_reviewer.redact import redact
+from ai_reviewer.tools import MAX_RESULT_CHARS, TOOL_SPECS, Toolbox, describe_errors
 
 log = logging.getLogger(__name__)
 
 # Includes the model's hidden reasoning, so it must be well above the size of a review.
 MAX_OUTPUT_TOKENS = 16_000
-MAX_ATTEMPTS = 2
-MAX_SECONDS = 150  # no second attempt after this long
+MAX_ITERATIONS = 10
+MAX_TOOL_CALLS = 25
+MAX_REJECTED = 2  # in a row: invalid submissions or answers without any tool call
+# Checked between calls: a hanging call can run longer, up to its own timeout and retries.
+MAX_SECONDS = 150
+LAST_TURN_SECONDS = 40  # kept back for the final submission
+SUBMIT_NOW = "Budget used up. Call submit_review now with what you know; no other tool will run."
 MAX_BODY_CHARS = 4_000
 MAX_LISTED_FILES = 200
 # Code averages 3-4 characters per token; the low end overestimates, which is the safe side.
 CHARS_PER_TOKEN = 3
-# The tool schema (about 1,600 characters) and a retry: the rejected answer plus the errors.
+RESULT_TOKENS = MAX_RESULT_CHARS // CHARS_PER_TOKEN  # the largest tool result
+# The tool schemas (about 3,500 characters) and a retry: the rejected answer plus the errors.
 RESERVED_CHARS = 10_000
 MAX_OMITTED_NOTE_CHARS = 1_000
 
@@ -63,18 +72,24 @@ def run_agent(
     llm: LLMClient,
     config: RepoConfig,
     max_input_tokens: int,
+    toolbox: Toolbox | None = None,
     not_shown: Sequence[str] = (),
 ) -> Review:
     """Review already redacted `files`; the result is incomplete if the model never submits.
 
-    `not_shown` are paths the PR also changes but whose diff is left out.
+    Without a `toolbox` the model only sees the diff. `not_shown` are paths the PR also changes but
+    whose diff is left out.
     """
     started = time.monotonic()
-    system = build_system_prompt(config)
+    files = [file.model_copy(update={"path": redact(file.path)}) for file in files]
+    not_shown = [redact(path) for path in not_shown]
+    system = build_system_prompt(config, with_tools=toolbox is not None)
+    # Every turn sends the whole conversation again, so tool results need room next to the diff.
+    diff_tokens = max_input_tokens // 2 if toolbox else max_input_tokens
     prompt, omitted = build_user_prompt(
         pr,
         files,
-        max_chars=max_input_tokens * CHARS_PER_TOKEN - len(system) - RESERVED_CHARS,
+        max_chars=diff_tokens * CHARS_PER_TOKEN - len(system) - RESERVED_CHARS,
         not_shown=not_shown,
     )
     if prompt is None:
@@ -84,24 +99,52 @@ def run_agent(
             complete=False,
             omitted=omitted,
         )
+    # The same list on every turn, also when the budget is used up: the history refers to it.
+    tools = [*TOOL_SPECS, SUBMIT_TOOL] if toolbox else [SUBMIT_TOOL]
     messages: list[Message] = [UserMessage(text=prompt)]
+    context = (len(system) + len(prompt)) // CHARS_PER_TOKEN
     usage = Usage()
+    rejected = 0
+    last_turn = False
     submitted: SubmitReview | None = None
-    while submitted is None and usage.iterations < MAX_ATTEMPTS:
-        completion = llm.complete(system, messages, [SUBMIT_TOOL], MAX_OUTPUT_TOKENS)
+    while True:
+        completion = llm.complete(system, messages, tools, MAX_OUTPUT_TOKENS)
         usage.iterations += 1
-        usage.tool_calls += len(completion.tool_calls)
         usage.input_tokens += completion.usage.input_tokens
         usage.output_tokens += completion.usage.output_tokens
         submitted, problem = _read_submission(completion)
-        if submitted is None:
-            log.warning("attempt %d gave no valid review: %s", usage.iterations, problem)
-            if time.monotonic() - started > MAX_SECONDS:
+        if submitted or last_turn:
+            break
+        if problem:
+            log.warning("turn %d: %s", usage.iterations, problem)
+            rejected += 1
+            if rejected == MAX_REJECTED:
                 break
-            # An empty turn (all output spent on reasoning) is not valid input for the next call.
-            if completion.text or completion.tool_calls:
-                messages.append(completion.message)
-            messages.append(_retry_message(completion, problem))
+
+        else:
+            rejected = 0
+        context = max(context, completion.usage.input_tokens + completion.usage.output_tokens)
+        results: list[ToolResult] = []
+        for call in completion.tool_calls:
+            # Per call, not per turn: one turn can ask for many files.
+            has_room = context + RESULT_TOKENS <= max_input_tokens
+            result = _answer(call, problem, toolbox, usage, has_room=has_room)
+            context += len(result.content) // CHARS_PER_TOKEN + 1
+            results.append(result)
+        # An empty turn (all output spent on reasoning) is not valid input for the next call.
+        if completion.text or completion.tool_calls:
+            messages.append(completion.message)
+        if reason := _used_up(usage, time.monotonic() - started, context, max_input_tokens):
+            log.info("review budget used up: %s", reason)
+            last_turn = True
+            problem = f"{problem}\n{SUBMIT_NOW}".strip()
+        # APIs reject a turn that leaves any tool call unanswered.
+        if results:
+            if last_turn:
+                results[-1].content += f"\n\n{SUBMIT_NOW}"
+            messages.append(ToolMessage(results=results))
+        else:
+            messages.append(UserMessage(text=problem))
     usage.duration_s = time.monotonic() - started
     if submitted is None:
         return Review(
@@ -115,12 +158,43 @@ def run_agent(
     )
 
 
-def build_system_prompt(config: RepoConfig) -> str:
-    template = (package_files("ai_reviewer") / "prompts" / "system.md").read_text(encoding="utf-8")
+def _answer(
+    call: ToolCall, problem: str, toolbox: Toolbox | None, usage: Usage, *, has_room: bool
+) -> ToolResult:
+    if call.name == SUBMIT_TOOL.name:
+        return ToolResult(call_id=call.id, content=problem, is_error=True)
+    if toolbox is None:
+        return ToolResult(call_id=call.id, content="Unknown tool.", is_error=True)
+    if usage.tool_calls >= MAX_TOOL_CALLS or not has_room:
+        return ToolResult(call_id=call.id, content="Not run: budget used up.", is_error=True)
+    usage.tool_calls += 1
+    log.info("tool %s %s", call.name, redact(call.arguments)[:200])
+    return toolbox.run(call)
+
+
+def _used_up(usage: Usage, elapsed: float, context: int, max_input_tokens: int) -> str | None:
+    """Which budget leaves room for only one more call, if any."""
+    if usage.iterations >= MAX_ITERATIONS - 1:
+        return "iterations"
+    if usage.tool_calls >= MAX_TOOL_CALLS:
+        return "tool calls"
+    if elapsed > MAX_SECONDS - LAST_TURN_SECONDS:
+        return "time"
+    # The next turn may add one more result of the maximum size.
+    if context + RESULT_TOKENS > max_input_tokens:
+        return "input tokens"
+    return None
+
+
+def build_system_prompt(config: RepoConfig, *, with_tools: bool = False) -> str:
+    prompts = package_files("ai_reviewer") / "prompts"
+    template = (prompts / "system.md").read_text(encoding="utf-8")
+    tools = (prompts / "tools.md").read_text(encoding="utf-8") if with_tools else ""
     rules = "".join(f"- {rule}\n" for rule in config.rules)
     return Template(template).substitute(
         language=_LANGUAGES[config.review.language],
         strictness=_STRICTNESS[config.review.strictness],
+        tools=f"\n{tools}" if tools else "",
         rules=f"\n## Team rules\n{rules}" if rules else "",
     )
 
@@ -170,28 +244,15 @@ def _cut(view: str, room: int) -> str:
 
 
 def _read_submission(completion: Completion) -> tuple[SubmitReview | None, str]:
+    """The submitted review, or what is wrong. Neither if the model is still using tools."""
     call = next((c for c in completion.tool_calls if c.name == SUBMIT_TOOL.name), None)
     if call is None:
+        if completion.tool_calls:
+            return None, ""
         if completion.truncated:
             return None, "The answer was cut off. Call submit_review with fewer, shorter findings."
         return None, "You did not call submit_review. Call it now with your review."
     try:
         return SubmitReview.model_validate_json(call.arguments), ""
     except ValidationError as exc:
-        errors = [
-            f"{'.'.join(map(str, error['loc'])) or 'input'}: {error['msg']}"
-            for error in exc.errors()[:10]
-        ]
-        return None, "Invalid input, fix it and call submit_review again: " + "; ".join(errors)
-
-
-def _retry_message(completion: Completion, problem: str) -> Message:
-    # APIs reject a turn that leaves any tool call unanswered.
-    if completion.tool_calls:
-        return ToolMessage(
-            results=[
-                ToolResult(call_id=call.id, content=problem, is_error=True)
-                for call in completion.tool_calls
-            ]
-        )
-    return UserMessage(text=problem)
+        return None, f"{describe_errors(exc)}. Fix it and call submit_review again."

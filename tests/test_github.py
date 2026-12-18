@@ -1,4 +1,3 @@
-import io
 import json
 import tarfile
 from collections.abc import Iterator
@@ -8,6 +7,7 @@ from typing import Any
 import httpx
 import pytest
 import respx
+from conftest import make_tarball
 
 from ai_reviewer.github import (
     MAX_RETRIES,
@@ -349,20 +349,6 @@ def test_token_never_in_error_messages(
 # --- tarballs
 
 
-def make_tarball(entries: list[tarfile.TarInfo | tuple[str, bytes]]) -> bytes:
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-        for entry in entries:
-            if isinstance(entry, tarfile.TarInfo):
-                tar.addfile(entry)
-            else:
-                name, data = entry
-                info = tarfile.TarInfo(name)
-                info.size = len(data)
-                tar.addfile(info, io.BytesIO(data))
-    return buffer.getvalue()
-
-
 def directory(name: str) -> tarfile.TarInfo:
     info = tarfile.TarInfo(name)
     info.type = tarfile.DIRTYPE
@@ -416,8 +402,9 @@ def test_download_tarball_follows_codeload_redirect(
         [("root/a.txt", b"a"), symlink("root/abs", "/etc/passwd")],
         [("root/a.txt", b"a"), ("other/b.txt", b"b")],  # two top-level directories
         [("/etc/cron.d/evil", b"x")],  # absolute path
+        [("root/" + "a/" * 1000 + "b.txt", b"x")],
     ],
-    ids=["dotdot", "symlink-escape", "symlink-absolute", "two-roots", "absolute"],
+    ids=["dotdot", "symlink-escape", "symlink-absolute", "two-roots", "absolute", "deep"],
 )
 def test_download_tarball_rejects_unsafe_archives(
     gh: GitHubClient,

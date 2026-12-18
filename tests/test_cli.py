@@ -40,7 +40,7 @@ def test_dry_run_prints_findings_and_posts_nothing(monkeypatch: pytest.MonkeyPat
         api.get("/pulls/7/files").respond(
             json=[{"filename": "app.py", "status": "added", "patch": patch}]
         )
-        result = CliRunner().invoke(cli.app, [*ARGS, "--dry-run"])
+        result = CliRunner().invoke(cli.app, [*ARGS, "--dry-run", "--diff-only"])
         assert {call.request.method for call in api.calls} == {"GET"}
     assert result.exit_code == 0, result.output
     assert "app.py:2-2 [major/bug, 0.90] Off by one" in result.output

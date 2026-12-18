@@ -1,15 +1,17 @@
+import contextlib
 import json
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
 import respx
-from conftest import FakeLLM, make_finding, submit
+from conftest import FakeLLM, make_finding, make_tarball, submit, use_tools
 from pydantic import SecretStr
 
 from ai_reviewer.config import LLMConfig, LLMProvider, ReviewOptions
 from ai_reviewer.github import GitHubClient, GitHubError
-from ai_reviewer.llm import LLMRateLimitError, UserMessage
+from ai_reviewer.llm import LLMRateLimitError, ToolMessage, UserMessage
 from ai_reviewer.models import FileDiff, FileStatus
 from ai_reviewer.review import filter_findings, finding_key, limit_files, run
 
@@ -55,6 +57,8 @@ class Api:
         self.config = router.get(f"/repos/{REPO}/contents/.ai-review.yml").respond(404)
         self.files([file_json("app.py")])
         router.get(f"/repos/{REPO}/issues/7/comments").respond(json=[])
+        repository = make_tarball([("octo-app-abc/app.py", b"a = 1\nb = 2\nc = 3\n")])
+        self.tarball = router.get(f"/repos/{REPO}/tarball/abc123").respond(content=repository)
         self.reviews = router.post(f"/repos/{REPO}/pulls/7/reviews").respond(json={"id": 1})
         self.comments = router.post(f"/repos/{REPO}/issues/7/comments").respond(json={"id": 2})
 
@@ -77,9 +81,9 @@ def api() -> Iterator[Api]:
         yield Api(router)
 
 
-def run_with(llm: FakeLLM) -> None:
+def run_with(llm: FakeLLM, *, diff_only: bool = False) -> None:
     with GitHubClient("token", sleep=lambda _: None) as gh:
-        run(REPO, 7, gh, llm, LLM_CONFIG, BOT)
+        run(REPO, 7, gh, llm, LLM_CONFIG, BOT, diff_only=diff_only)
 
 
 def test_posts_inline_comment_and_summary(api: Api) -> None:
@@ -279,3 +283,39 @@ def test_filter_thresholds_order_and_cap() -> None:
     kept, hidden = filter_findings(findings, ReviewOptions(max_comments=3))
     assert [f.title for f in kept] == ["critical", "major high", "major low"]
     assert hidden == 1
+
+
+def test_model_can_read_the_repository(api: Api) -> None:
+    llm = FakeLLM(use_tools(("read_file", {"path": "app.py"})), submit(review_json()))
+    run_with(llm)
+    answer = llm.requests[1][-1]
+    assert isinstance(answer, ToolMessage)
+    assert "    3 c = 3" in answer.results[0].content
+    assert "1 tool call " in api.summary
+
+
+def test_diff_only_downloads_nothing(api: Api) -> None:
+    llm = FakeLLM(submit(review_json()))
+    run_with(llm, diff_only=True)
+    assert not api.tarball.called
+    assert llm.tools == [["submit_review"]]
+
+
+def test_failed_download_falls_back_to_the_diff(api: Api) -> None:
+    api.tarball.respond(500)
+    llm = FakeLLM(submit(review_json()))
+    run_with(llm)
+    assert llm.tools == [["submit_review"]]
+    assert "only the diff was read" in api.summary
+    assert "1 major" in api.summary
+
+
+@pytest.mark.parametrize("error", [LLMRateLimitError(), RuntimeError("bug")])
+def test_downloaded_code_is_always_deleted(
+    api: Api, error: Exception, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    with contextlib.suppress(RuntimeError):
+        run_with(FakeLLM(error))
+    assert api.tarball.called
+    assert list(tmp_path.iterdir()) == []
