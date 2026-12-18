@@ -227,14 +227,14 @@ CASES: list[tuple[str, str, dict[str, Any], RepoConfig, Action | None]] = [
         "pull_request_review_comment",
         review_comment("/ai explain"),
         DEFAULTS,
-        Explain(pr_number=PR, target="app/db.py:14", reply_to=200),
+        Explain(pr_number=PR, target="app/db.py:14", reply_to=50),
     ),
     (
         "/ai explain in a thread with explicit target",
         "pull_request_review_comment",
         review_comment("/ai explain other.py"),
         DEFAULTS,
-        Explain(pr_number=PR, target="other.py", reply_to=200),
+        Explain(pr_number=PR, target="other.py", reply_to=50),
     ),
     (
         "edited review comment",

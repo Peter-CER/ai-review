@@ -50,7 +50,7 @@ No other dependencies without asking.
 
 ```
 ai-reviewer/
-├── pyproject.toml, uv.lock, Dockerfile, action.yml, README.md, .env.example
+├── pyproject.toml, uv.lock, Dockerfile, .dockerignore, action.yml, .ai-review.yml, README.md, .env.example
 ├── .github/workflows/{ci.yml, ai-review.yml}
 ├── src/ai_reviewer/
 │   ├── cli.py        # typer app: `action`, `review`, `eval`; the only place that wires objects together
@@ -65,6 +65,7 @@ ai-reviewer/
 │   ├── tools.py      # read-only tools over the extracted repository
 │   ├── search_worker.py  # regex search in a child process that can be killed
 │   ├── review.py     # orchestration: filter, redact, dedup, publish, summary
+│   ├── commands.py   # answers to `/ai explain`, `/ai fix`, `/ai help`
 │   └── prompts/{system.md, tools.md, explain.md, fix.md}
 ├── tests/{test_*.py, fixtures/}
 └── eval/{cases/, results/}
@@ -83,7 +84,7 @@ ai-reviewer/
 | `command` | `issue_comment: created` on a PR, or `pull_request_review_comment: created`, body starts with prefix | **on** |
 | `label` | `pull_request`: `labeled` with the configured label name | off |
 
-Example workflow shipped in README and used in `.github/workflows/ai-review.yml`:
+Example workflow for other repositories, shipped in README:
 ```yaml
 on:
   pull_request: { types: [opened, reopened, synchronize, ready_for_review, review_requested, labeled] }
@@ -105,6 +106,10 @@ jobs:
 ```
 
 Notes:
+- PRs from forks are skipped: GitHub gives their workflows no secrets, and their comments would let the
+  bot run on code from outside.
+- This repository's own workflow checks out the default branch and runs the action from there
+  (`uses: ./`), so a PR cannot change the bot and reach the key.
 - `reviewer` mode needs a **machine user account** (e.g. `peter-review-bot`) with a fine-grained PAT stored
   as `AI_REVIEWER_TOKEN`, because `github-actions[bot]` cannot be requested as a reviewer. Other modes work
   with the default `GITHUB_TOKEN`. `bot_login` comes from the action input or is resolved via `GET /user`.
@@ -251,12 +256,16 @@ code unless the change breaks something else; write in the configured language.
    `password=`/`api_key=` literals) from everything sent to the model. A secret in added lines becomes a
    `security/critical` finding created by code, never echoing the value.
 6. Run agent → filter by `min_severity`, `min_confidence`, `max_comments` (severity, then confidence).
-7. Dedup: each comment ends with `<!-- ai-review:key=<sha1(path|category|title)[:10]> -->`;
-   skip findings whose key already exists among the bot's comments.
+7. Dedup: each comment ends with `<!-- ai-review:key=<sha1(path|category|title)[:10]> category=<c> -->`.
+   Skip a finding if one of the bot's comments on that file has the same key, or the same category within
+   3 lines (the model words titles differently each run). The summary says how many were skipped.
 8. Publish findings on commentable lines in one `create_review`; the rest go to the summary.
-9. Upsert summary (`<!-- ai-review:summary sha=<head> -->`): counts by severity, short verdict,
+9. Upsert summary (`<!-- ai-review:summary sha=<head> -->`, with ` failed` after the SHA if the review did
+   not finish, so that step 3 does not skip the retry): counts by severity, short verdict,
    not-reviewed files, footer with model, tokens and duration.
-`Explain` / `Fix` / `Help`: short prompts from `prompts/`, answer as reply or PR comment.
+`Explain` / `Fix` / `Help` (`commands.py`): one model call without repository tools, prompts from
+`prompts/`, answer as reply or PR comment. `Fix` answers with a one-click suggestion for the thread's lines;
+the bot never pushes code.
 Failures (LLM error, budget) → a short "review failed: <reason>" summary, exit code 0 (never break the PR's CI).
 
 ### 6.4 CLI (`cli.py`, typer) — the composition root

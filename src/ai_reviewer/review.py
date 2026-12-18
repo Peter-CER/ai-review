@@ -13,7 +13,13 @@ from pydantic import BaseModel
 from ai_reviewer.agent import run_agent
 from ai_reviewer.config import CONFIG_PATH, LLMConfig, ReviewOptions, load_repo_config
 from ai_reviewer.diff import DiffParseError, annotate
-from ai_reviewer.github import GitHubClient, GitHubError, InlineComment
+from ai_reviewer.github import (
+    Comment,
+    CommentKind,
+    GitHubClient,
+    GitHubError,
+    InlineComment,
+)
 from ai_reviewer.llm import LLMClient, LLMError
 from ai_reviewer.models import (
     Category,
@@ -35,6 +41,7 @@ MAX_FILES_IF_LARGE = 15
 MAX_FINDINGS_CHARS = 40_000
 MAX_LISTED_PATHS = 50
 MAX_PATH_CHARS = 200
+NEARBY_LINES = 3
 SUMMARY_MARKER = "<!-- ai-review:summary"
 
 
@@ -48,6 +55,7 @@ class ReviewResult(BaseModel):
     hidden: int = 0  # findings over `max_comments`
     not_reviewed: list[str] = []
     warnings: list[str] = []
+    already_posted: int = 0  # findings that have a comment from an earlier run
     error: str | None = None  # the LLM failed; `findings` then holds only detected secrets
 
 
@@ -234,6 +242,16 @@ def publish(
         fits = all(n in lines for n in range(finding.start_line, finding.end_line + 1))
         (inline if fits else rest).append(finding)
     if inline:
+        known = [
+            comment
+            for comment in gh.list_comments(repo, pr.number)
+            if comment.kind is CommentKind.REVIEW
+            and comment.author.casefold() == bot_login.casefold()
+        ]
+        new = [finding for finding in inline if not _is_known(finding, known)]
+        result = result.model_copy(update={"already_posted": len(inline) - len(new)})
+        inline = new
+    if inline:
         body = f"AI review: {_count(len(inline), 'inline comment')}. See the summary comment."
         try:
             gh.create_review(repo, pr.number, pr.head_sha, [_inline(f) for f in inline], body)
@@ -242,25 +260,36 @@ def publish(
                 raise
             # GitHub rejects the whole review for one bad line; don't lose the findings.
             log.warning("GitHub rejected the inline comments: %s", exc)
-            inline, rest = [], result.findings
-    _upsert_summary(repo, pr, gh, render_summary(result, rest, llm_config), bot_login)
+            rest += inline
+    _upsert_summary(
+        repo,
+        pr,
+        gh,
+        render_summary(result, rest, llm_config),
+        bot_login,
+        done=result.error is None and result.review.complete,
+    )
 
 
 def render_summary(result: ReviewResult, not_inline: list[Finding], llm_config: LLMConfig) -> str:
     """The summary comment's Markdown, without its marker."""
     review = result.review
-    parts = ["## AI review", _verdict(result), _clean(review.summary)]
+    parts = ["## AI review", _verdict(result), clean_text(review.summary)]
     if not_inline:
         parts.append(_finding_list(not_inline))
+    if result.already_posted:
+        parts.append(f"{_count(result.already_posted, 'finding')} already commented on earlier.")
     if result.hidden:
         parts.append(f"{_count(result.hidden, 'more finding')} hidden by `max_comments`.")
     if result.not_reviewed:
-        paths = "\n".join(f"- {_code(path)}" for path in result.not_reviewed[:MAX_LISTED_PATHS])
+        paths = "\n".join(
+            f"- {inline_code(path)}" for path in result.not_reviewed[:MAX_LISTED_PATHS]
+        )
         more = len(result.not_reviewed) - MAX_LISTED_PATHS
         parts.append(
             f"### Not (fully) reviewed\n\n{paths}" + (f"\n- … and {more} more" if more > 0 else "")
         )
-    parts += [f"> ⚠️ {_clean(warning)}" for warning in result.warnings]
+    parts += [f"> ⚠️ {clean_text(warning)}" for warning in result.warnings]
     usage = review.usage
     parts.append(
         _footer(
@@ -279,22 +308,51 @@ def finding_key(finding: Finding) -> str:
     return hashlib.sha1(text.encode(), usedforsecurity=False).hexdigest()[:10]
 
 
-def _inline(finding: Finding) -> InlineComment:
-    body = (
-        f"**{finding.severity} · {finding.category}** — {_clean(finding.title)}\n\n"
-        f"{_clean(finding.body)}"
-    )
+def suggestion_block(code: str | None) -> str | None:
+    """A one-click suggestion, or None if there is none that is safe to apply."""
     # The model only saw the mask, so applying such a suggestion would break the file.
     # A marker inside one could pass for our own key.
-    if finding.suggestion is not None and not any(
-        text in finding.suggestion for text in (MASK, "<!-- ai-review")
-    ):
-        fence = "```"
-        while fence in finding.suggestion:
-            fence += "`"
-        code = finding.suggestion.removesuffix("\n")
-        body += f"\n\n{fence}suggestion\n{code}\n{fence}"
-    body += f"\n\n<!-- ai-review:key={finding_key(finding)} -->"
+    if code is None or MASK in code or "<!-- ai-review" in code:
+        return None
+    fence = "```"
+    while fence in code:
+        fence += "`"
+    newline = "" if code == "" else "\n"  # an empty suggestion deletes the lines
+    return f"{fence}suggestion\n{code.removesuffix(chr(10))}{newline}{fence}"
+
+
+_KEY_MARKER = re.compile(r"<!-- ai-review:key=(\w+) category=(\w+) -->\s*$")
+
+
+def _is_known(finding: Finding, comments: list[Comment]) -> bool:
+    """True if one of the bot's inline `comments` already reports this finding.
+
+    The model words the same problem differently each time, so besides the exact key a comment of
+    the same category close by counts too.
+    """
+    for comment in comments:
+        marker = _KEY_MARKER.search(comment.body)  # at the end: earlier text is the model's
+        if marker is None or comment.path != finding.path:
+            continue
+        if marker[1] == finding_key(finding):
+            return True
+        if (
+            marker[2] == finding.category
+            and comment.line is not None
+            and finding.start_line - NEARBY_LINES <= comment.line <= finding.end_line + NEARBY_LINES
+        ):
+            return True
+    return False
+
+
+def _inline(finding: Finding) -> InlineComment:
+    body = (
+        f"**{finding.severity} · {finding.category}** — {clean_text(finding.title)}\n\n"
+        f"{clean_text(finding.body)}"
+    )
+    if block := suggestion_block(finding.suggestion):
+        body += f"\n\n{block}"
+    body += f"\n\n<!-- ai-review:key={finding_key(finding)} category={finding.category} -->"
     multiline = finding.start_line < finding.end_line
     return InlineComment(
         path=finding.path,
@@ -306,7 +364,7 @@ def _inline(finding: Finding) -> InlineComment:
 
 def _verdict(result: ReviewResult) -> str:
     if result.error:
-        return f"**Review failed:** {_clean(result.error)}"
+        return f"**Review failed:** {clean_text(result.error)}"
     if not result.files:
         return "**Nothing was reviewed.**"
     if not result.review.complete:
@@ -324,10 +382,26 @@ def _footer(llm_config: LLMConfig, *stats: str) -> str:
     return f"<sub>{' · '.join([f'{llm_config.provider} / {llm_config.model}', *stats])}</sub>"
 
 
+def already_reviewed(repo: str, pr: PullRequest, gh: GitHubClient, bot_login: str) -> bool:
+    """True if the bot's summary says that this commit was reviewed successfully."""
+    marker = _summary_marker(pr, done=True)
+    return any(
+        comment.kind is CommentKind.ISSUE
+        and comment.author.casefold() == bot_login.casefold()
+        and comment.body.rstrip().endswith(marker)
+        for comment in gh.list_comments(repo, pr.number)
+    )
+
+
+def _summary_marker(pr: PullRequest, *, done: bool) -> str:
+    # A failed review must not stop the next run from trying again.
+    return f"{SUMMARY_MARKER} sha={pr.head_sha}{'' if done else ' failed'} -->"
+
+
 def _upsert_summary(
-    repo: str, pr: PullRequest, gh: GitHubClient, body: str, bot_login: str
+    repo: str, pr: PullRequest, gh: GitHubClient, body: str, bot_login: str, *, done: bool
 ) -> None:
-    marked = f"{body}\n\n{SUMMARY_MARKER} sha={pr.head_sha} -->"
+    marked = f"{body}\n\n{_summary_marker(pr, done=done)}"
     gh.upsert_issue_comment(repo, pr.number, SUMMARY_MARKER, marked, author=bot_login)
 
 
@@ -335,8 +409,8 @@ def _finding_list(findings: list[Finding]) -> str:
     text = "### Findings without an inline comment\n"
     for i, f in enumerate(findings):
         item = (
-            f"\n- **{f.severity}** {_code(f.path)} line {f.start_line} — **{_clean(f.title)}**\n\n"
-            + _indent(_clean(f.body))
+            f"\n- **{f.severity}** {inline_code(f.path)} line {f.start_line} — "
+            f"**{clean_text(f.title)}**\n\n" + _indent(clean_text(f.body))
         )
         if len(text) + len(item) > MAX_FINDINGS_CHARS:
             return f"{text}\n- … and {len(findings) - i} more"
@@ -347,7 +421,7 @@ def _finding_list(findings: list[Finding]) -> str:
 _CODE_OR_MENTION = re.compile(r"(```.*?```|`[^`\n]+`)|(?<![\w`])@(?=\w)", re.DOTALL)
 
 
-def _clean(text: str) -> str:
+def clean_text(text: str) -> str:
     """Make model text safe to embed: a PR can steer it.
 
     Prevents forged HTML comment markers, @mentions that notify people, and an unclosed code fence
@@ -360,7 +434,7 @@ def _clean(text: str) -> str:
     return text
 
 
-def _code(path: str) -> str:
+def inline_code(path: str) -> str:
     """A path as inline code. Both the model and PR authors can choose odd names."""
     shown = path if path.isprintable() else repr(path)
     shown = shown.replace("<!--", "<\u200b!--").replace("`", "'")
