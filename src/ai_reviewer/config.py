@@ -2,6 +2,7 @@
 
 import logging
 from enum import StrEnum
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
@@ -16,6 +17,9 @@ CONFIG_PATH = ".ai-review.yml"
 
 class ConfigError(Exception):
     """The process settings are incomplete or contradictory."""
+
+
+type ReasoningEffort = Literal["low", "medium", "high"]
 
 
 class LLMProvider(StrEnum):
@@ -51,6 +55,9 @@ class LLMConfig(BaseModel):
     api_key: SecretStr | None
     base_url: str | None
     max_input_tokens: int
+    timeout_s: float = 150.0  # per attempt
+    max_retries: int = 1
+    reasoning_effort: ReasoningEffort | None = None  # None: the API's default
 
 
 class _Preset(BaseModel):
@@ -58,13 +65,21 @@ class _Preset(BaseModel):
     base_url: str | None = None
     max_input_tokens: int
     needs_key: bool = True
+    timeout_s: float = 150.0
+    max_retries: int = 1
+    reasoning_effort: ReasoningEffort | None = None
 
 
 _PRESETS = {
     LLMProvider.GEMINI: _Preset(
-        model="gemini-4-hydrogen",
+        model="gemini-helium",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
         max_input_tokens=100_000,  # far below the context window: free tiers limit tokens/minute
+        # The free tier sometimes hangs while a new request is answered in seconds.
+        timeout_s=50.0,
+        max_retries=2,
+        # At the default level, reasoning used up all output tokens before the review was written.
+        reasoning_effort="medium",
     ),
     LLMProvider.ANTHROPIC: _Preset(model="claude-sonnet-5-5", max_input_tokens=150_000),
     # Local models often have small context windows and need no key.
@@ -91,6 +106,9 @@ def resolve_llm(settings: Settings) -> LLMConfig:
         api_key=settings.llm_api_key,
         base_url=settings.llm_base_url or preset.base_url,
         max_input_tokens=settings.llm_max_input_tokens or preset.max_input_tokens,
+        timeout_s=preset.timeout_s,
+        max_retries=preset.max_retries,
+        reasoning_effort=preset.reasoning_effort,
     )
 
 

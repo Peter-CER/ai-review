@@ -12,8 +12,6 @@ from ai_reviewer import review as reviewer
 from ai_reviewer.config import ConfigError, LLMConfig, LLMProvider, Settings, resolve_llm
 from ai_reviewer.github import GitHubClient, GitHubError
 from ai_reviewer.llm import (
-    MAX_RETRIES,
-    TIMEOUT_S,
     AnthropicClient,
     LLMClient,
     OpenAICompatClient,
@@ -64,7 +62,9 @@ def build_llm(config: LLMConfig) -> LLMClient:
     if config.provider is LLMProvider.ANTHROPIC:
         return AnthropicClient(
             config.model,
-            anthropic.Anthropic(api_key=key, max_retries=MAX_RETRIES, timeout=TIMEOUT_S),
+            anthropic.Anthropic(
+                api_key=key, max_retries=config.max_retries, timeout=config.timeout_s
+            ),
         )
     return OpenAICompatClient(
         config.model,
@@ -72,9 +72,10 @@ def build_llm(config: LLMConfig) -> LLMClient:
             # The SDK insists on a key and would fall back to OPENAI_API_KEY; Ollama ignores it.
             api_key=key or "not-needed",
             base_url=config.base_url,
-            max_retries=MAX_RETRIES,
-            timeout=TIMEOUT_S,
+            max_retries=config.max_retries,
+            timeout=config.timeout_s,
         ),
+        config.reasoning_effort,
     )
 
 

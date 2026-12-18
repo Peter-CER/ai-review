@@ -191,7 +191,7 @@ Two implementations, three providers:
 
 | `LLM_PROVIDER` | Implementation | Base URL / auth | Default model | Use case |
 |---|---|---|---|---|
-| `gemini` **(default)** | `OpenAICompatClient` | `https://generativelanguage.googleapis.com/v1beta/openai/`, key = `LLM_API_KEY` | `gemini-4-hydrogen` | free tier for trying out and public code; paid key for teams |
+| `gemini` **(default)** | `OpenAICompatClient` | `https://generativelanguage.googleapis.com/v1beta/openai/`, key = `LLM_API_KEY` | `gemini-helium` | free tier for trying out and public code; paid key for teams |
 | `anthropic` | `AnthropicClient` | Anthropic SDK, key = `LLM_API_KEY` | `claude-sonnet-5-5` | paid, best quality, for companies |
 | `openai_compat` | `OpenAICompatClient` | `LLM_BASE_URL` + optional `LLM_API_KEY` | required via `LLM_MODEL` | Ollama (local, free), Groq, NVIDIA (free for testing only), OpenAI… |
 
@@ -207,7 +207,7 @@ Two implementations, three providers:
 - Context budget: setting `LLM_MAX_INPUT_TOKENS` with a provider default (conservative for
   `gemini`, whose free tier limits tokens per minute; generous for `anthropic`). The agent trims the
   diff view and tool results to stay under it and tells the model when output was truncated.
-- Rate limits (HTTP 429): retry with backoff up to 3×, then fail gracefully with a clear summary message
+- Rate limits (HTTP 429): retry with backoff (attempts and timeout per provider preset), then fail gracefully with a clear summary message
   ("LLM rate limit reached — try later or configure a paid provider").
 - Fail fast at startup with a clear error if the chosen provider lacks its key/base URL.
 - The summary footer always shows provider + model.

@@ -194,6 +194,29 @@ def test_deleted_file_with_a_malformed_patch_is_fine(api: Api) -> None:
     assert "1 major" in api.summary
 
 
+def test_secrets_of_one_kind_share_a_comment(api: Api) -> None:
+    api.files([file_json("app.py", f"@@ -0,0 +1,2 @@\n+t = '{TOKEN}'\n+u = '{TOKEN}'")])
+    run_with(FakeLLM(submit({"summary": "ok", "findings": []})))
+    (comment,) = api.review["comments"]
+    assert comment["line"] == 1
+    assert "Also on line(s) 2." in comment["body"]
+
+
+@pytest.mark.parametrize(
+    ("path", "reported"), [("app.py", True), ("tests/a.py", False), ("src/a.test.ts", False)]
+)
+def test_made_up_passwords_in_tests_are_not_reported(api: Api, path: str, reported: bool) -> None:
+    api.files([file_json(path, "@@ -0,0 +1 @@\n+password = 'hunter2!'")])
+    run_with(FakeLLM(submit({"summary": "ok", "findings": []})))
+    assert api.reviews.called is reported
+
+
+def test_known_token_formats_are_reported_in_tests_too(api: Api) -> None:
+    api.files([file_json("tests/a.py", f"@@ -0,0 +1 @@\n+t = '{TOKEN}'")])
+    run_with(FakeLLM(submit({"summary": "ok", "findings": []})))
+    assert api.reviews.called
+
+
 def test_secrets_are_reported_even_if_the_llm_fails(api: Api) -> None:
     api.files([file_json("app.py", f"@@ -0,0 +1 @@\n+t = '{TOKEN}'")])
     run_with(FakeLLM(LLMRateLimitError()))

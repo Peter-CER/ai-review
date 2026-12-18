@@ -22,7 +22,7 @@ from ai_reviewer.models import (
     Review,
     Severity,
 )
-from ai_reviewer.redact import MASK, redact, redact_patch
+from ai_reviewer.redact import MASK, Secret, redact, redact_patch
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +33,10 @@ MAX_FINDINGS_CHARS = 40_000
 MAX_LISTED_PATHS = 50
 MAX_PATH_CHARS = 200
 SUMMARY_MARKER = "<!-- ai-review:summary"
+
+_TEST_PATH = re.compile(
+    r"(?i)(?:^|/)(?:tests?|__tests__|fixtures)/|(?:^|/)test_|_test\.|\.(?:test|spec)\."
+)
 
 
 class ReviewResult(BaseModel):
@@ -140,22 +144,32 @@ def redact_file(file: FileDiff) -> tuple[FileDiff, list[Finding]]:
     if file.status is FileStatus.REMOVED:
         return file.model_copy(update={"patch": ""}), []  # deleted content is never shown
     patch, secrets = redact_patch(file.patch)
-    findings = [
-        Finding(
-            path=file.path,
-            start_line=secret.line,
-            end_line=secret.line,
-            severity=Severity.CRITICAL,
-            category=Category.SECURITY,
-            title=f"Possible {secret.kind} committed",
-            body=f"This line looks like it contains a {secret.kind}. If it is real, revoke it now: "
-            "it stays in the git history even after it is removed. Load it from the environment "
-            "or a secret store instead.",
-            confidence=secret.confidence,
-        )
-        for secret in secrets
-    ]
+    by_kind: dict[str, list[Secret]] = {}
+    for secret in secrets:
+        by_kind.setdefault(secret.kind, []).append(secret)
+    findings = [_secret_finding(file.path, group) for group in by_kind.values()]
     return file.model_copy(update={"patch": patch}), findings
+
+
+def _secret_finding(path: str, group: list[Secret]) -> Finding:
+    """One finding for all secrets of a kind in a file: a comment per line would be noise."""
+    first = group[0]
+    others = ", ".join(str(secret.line) for secret in group[1:21])
+    confidence = first.confidence
+    if confidence < 1 and _TEST_PATH.search(path):
+        confidence = 0.4  # made-up passwords are normal in tests; known token formats are not
+    return Finding(
+        path=path,
+        start_line=first.line,
+        end_line=first.line,
+        severity=Severity.CRITICAL,
+        category=Category.SECURITY,
+        title=f"Possible {first.kind} committed",
+        body="If this is real, revoke it now: it stays in the git history even after it is "
+        "removed. Load it from the environment or a secret store instead."
+        + (f"\n\nAlso on line(s) {others}." if others else ""),
+        confidence=confidence,
+    )
 
 
 def filter_findings(findings: list[Finding], options: ReviewOptions) -> tuple[list[Finding], int]:

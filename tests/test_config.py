@@ -121,7 +121,7 @@ def make_settings(**values: Any) -> Settings:
 
 def test_gemini_defaults() -> None:
     config = resolve_llm(make_settings(llm_provider="gemini", llm_api_key="k"))
-    assert config.model == "gemini-4-hydrogen"
+    assert config.model == "gemini-helium"
     assert config.base_url is not None
     assert "generativelanguage.googleapis.com" in config.base_url
 

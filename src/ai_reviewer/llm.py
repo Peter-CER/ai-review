@@ -1,4 +1,7 @@
-"""LLM clients behind one small interface: Anthropic and any OpenAI-compatible API."""
+"""LLM clients behind one small interface: Anthropic and any OpenAI-compatible API.
+
+Retries (429, 5xx, network) with backoff and Retry-After are done by the SDKs, see `cli.build_llm`.
+"""
 
 import json
 from typing import Any, Protocol
@@ -8,11 +11,8 @@ import openai
 from openai.types.chat import ChatCompletion
 from pydantic import BaseModel
 
+from ai_reviewer.config import ReasoningEffort
 from ai_reviewer.models import Usage
-
-# Retries (429, 5xx, network) with backoff and Retry-After are done by the SDKs.
-MAX_RETRIES = 3
-TIMEOUT_S = 180.0
 
 
 class LLMError(Exception):
@@ -22,6 +22,11 @@ class LLMError(Exception):
 class LLMRateLimitError(LLMError):
     def __init__(self) -> None:
         super().__init__("LLM rate limit reached — try later or configure a paid provider")
+
+
+class LLMTimeoutError(LLMError):
+    def __init__(self) -> None:
+        super().__init__("the LLM did not answer in time — try again later")
 
 
 class ToolSpec(BaseModel):
@@ -105,6 +110,8 @@ class AnthropicClient:
             raise LLMRateLimitError from exc
         except anthropic.APIStatusError as exc:
             raise _status_error(exc.status_code) from exc
+        except anthropic.APITimeoutError as exc:
+            raise LLMTimeoutError from exc
         except anthropic.APIError as exc:
             raise LLMError(f"LLM request failed ({type(exc).__name__})") from exc
         if response.stop_reason == "refusal":
@@ -132,8 +139,11 @@ class AnthropicClient:
 class OpenAICompatClient:
     """Any API that speaks OpenAI chat completions: Gemini, Ollama, NVIDIA, Groq, OpenAI…"""
 
-    def __init__(self, model: str, client: openai.OpenAI) -> None:
+    def __init__(
+        self, model: str, client: openai.OpenAI, reasoning_effort: ReasoningEffort | None = None
+    ) -> None:
         self._model = model
+        self._reasoning_effort = reasoning_effort
         self._client = client
 
     def complete(
@@ -148,6 +158,7 @@ class OpenAICompatClient:
                 # Not max_completion_tokens: many compatible servers only know the older name.
                 max_tokens=max_tokens,
                 messages=converted,
+                reasoning_effort=self._reasoning_effort or openai.omit,
                 tools=[
                     {
                         "type": "function",
@@ -164,6 +175,8 @@ class OpenAICompatClient:
             raise LLMRateLimitError from exc
         except openai.APIStatusError as exc:
             raise _status_error(exc.status_code) from exc
+        except openai.APITimeoutError as exc:
+            raise LLMTimeoutError from exc
         except openai.APIError as exc:
             raise LLMError(f"LLM request failed ({type(exc).__name__})") from exc
         # A wrong base URL can answer 200 with a web page, which the SDK hands back as a string.

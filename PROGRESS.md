@@ -38,13 +38,18 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
 - `cli.py`: `ai-reviewer review [--dry-run]`.
 
 ## Decisions
-- Default provider is `gemini` (`gemini-4-hydrogen`): GitHub Models was retired on 2026-07-30.
+- Default provider is `gemini` (`gemini-helium`, medium reasoning): GitHub Models was retired on 2026-07-30.
   NVIDIA's free API works through `openai_compat`, but its terms allow testing only.
 - Redaction moved from phase 4 to 3, so unredacted code never reaches an LLM. Own module because the
   phase 4 tools in `agent.py` need it too and `review.py` already imports `agent.py`.
 - Assistant turns are stored raw and replayed unchanged (Claude thinking blocks, Gemini signatures).
 - Tool choice is never forced: Claude Sonnet 5.5 rejects it. A plain-text answer gets one reminder.
-- LLM retries are left to the SDKs (`max_retries=3`); they honour `Retry-After`.
+- LLM retries are left to the SDKs. Gemini: 3 attempts of 50 s; others: 2 of 150 s. The first live post
+  took 12 minutes to fail with 4 attempts of 180 s while the free tier was hanging.
+- `gemini-4-hydrogen` was the first choice but timed out on nearly every call on 2026-12-18, even tiny ones.
+  `gemini-helium` at medium reasoning answered in under 20 s; at its default level it ran out of output.
+- Secrets: one finding per kind and file; generic credentials in test files fall below the default
+  confidence threshold. The first live post made 10 comments about fake secrets in our own tests.
 - LLM errors show only the HTTP status and a hint: provider messages can quote the request.
 - A 422 on the inline review moves all findings to the summary instead of losing them.
 - Suggestions containing `[REDACTED]` are dropped: applying one would overwrite the real code.

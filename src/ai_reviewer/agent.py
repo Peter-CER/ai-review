@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 # Includes the model's hidden reasoning, so it must be well above the size of a review.
 MAX_OUTPUT_TOKENS = 16_000
 MAX_ATTEMPTS = 2
+MAX_SECONDS = 150  # no second attempt after this long
 MAX_BODY_CHARS = 4_000
 MAX_LISTED_FILES = 200
 # Code averages 3-4 characters per token; the low end overestimates, which is the safe side.
@@ -95,6 +96,8 @@ def run_agent(
         submitted, problem = _read_submission(completion)
         if submitted is None:
             log.warning("attempt %d gave no valid review: %s", usage.iterations, problem)
+            if time.monotonic() - started > MAX_SECONDS:
+                break
             # An empty turn (all output spent on reasoning) is not valid input for the next call.
             if completion.text or completion.tool_calls:
                 messages.append(completion.message)

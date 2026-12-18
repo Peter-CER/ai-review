@@ -12,6 +12,7 @@ from ai_reviewer.llm import (
     LLMClient,
     LLMError,
     LLMRateLimitError,
+    LLMTimeoutError,
     OpenAICompatClient,
     ToolMessage,
     ToolResult,
@@ -169,3 +170,23 @@ def test_openai_web_page_instead_of_json_is_an_error() -> None:
     sdk = openai.OpenAI(api_key="k", base_url="https://llm.test", http_client=http)
     with pytest.raises(LLMError, match="LLM_BASE_URL"):
         OpenAICompatClient("m", sdk).complete("sys", [UserMessage(text="hi")], [], 500)
+
+
+def test_timeout_is_reported() -> None:
+    def hang(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout("slow", request=request)
+
+    http = openai.DefaultHttpxClient(transport=httpx2.MockTransport(hang))
+    sdk = openai.OpenAI(api_key="k", base_url="https://llm.test", http_client=http, max_retries=0)
+    with pytest.raises(LLMTimeoutError, match="in time"):
+        OpenAICompatClient("m", sdk).complete("sys", [UserMessage(text="hi")], [], 500)
+
+
+@pytest.mark.parametrize("effort", [None, "medium"])
+def test_reasoning_effort_is_sent_only_if_set(effort: Any) -> None:
+    sent: list[dict[str, Any]] = []
+    http = openai.DefaultHttpxClient(transport=transport(sent, (200, OPENAI_REPLY)))
+    sdk = openai.OpenAI(api_key="k", base_url="https://llm.test", http_client=http)
+    OpenAICompatClient("m", sdk, effort).complete("sys", [UserMessage(text="hi")], [], 500)
+    assert sent[0].get("reasoning_effort") == effort
+    assert ("reasoning_effort" in sent[0]) is (effort is not None)
