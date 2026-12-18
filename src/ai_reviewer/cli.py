@@ -34,6 +34,9 @@ def review(
     repo: Annotated[str, typer.Option(help="Repository as OWNER/NAME.")],
     pr: Annotated[int, typer.Option(min=1, help="Pull request number.")],
     dry_run: Annotated[bool, typer.Option(help="Print findings instead of posting.")] = False,
+    diff_only: Annotated[
+        bool, typer.Option("--diff-only", help="Don't let the model look at the repository.")
+    ] = False,
 ) -> None:
     """Review one pull request from this machine. Reads settings from `.env`."""
     if repo.count("/") != 1:
@@ -45,13 +48,15 @@ def review(
         with GitHubClient(settings.github_token.get_secret_value()) as gh:
             if dry_run:
                 pull = gh.get_pull_request(repo, pr)
-                result = reviewer.review_pull_request(repo, pull, gh, llm, llm_config)
+                result = reviewer.review_pull_request(
+                    repo, pull, gh, llm, llm_config, diff_only=diff_only
+                )
                 _print(result, llm_config)
                 if result.error:
                     raise typer.Exit(1)
             else:
                 login = settings.bot_login or gh.get_authenticated_login()
-                reviewer.run(repo, pr, gh, llm, llm_config, login)
+                reviewer.run(repo, pr, gh, llm, llm_config, login, diff_only=diff_only)
     except (ConfigError, GitHubError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc

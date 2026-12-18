@@ -3,7 +3,9 @@
 import hashlib
 import logging
 import re
+import tempfile
 from collections import Counter
+from pathlib import Path
 
 import pathspec
 from pydantic import BaseModel
@@ -23,6 +25,7 @@ from ai_reviewer.models import (
     Severity,
 )
 from ai_reviewer.redact import MASK, Secret, redact, redact_patch
+from ai_reviewer.tools import TEST_PATH, Toolbox
 
 log = logging.getLogger(__name__)
 
@@ -34,10 +37,6 @@ MAX_LISTED_PATHS = 50
 MAX_PATH_CHARS = 200
 SUMMARY_MARKER = "<!-- ai-review:summary"
 
-_TEST_PATH = re.compile(
-    r"(?i)(?:^|/)(?:tests?|__tests__|fixtures)/|(?:^|/)test_|_test\.|\.(?:test|spec)\."
-)
-
 
 class ReviewResult(BaseModel):
     """Everything needed to publish or print a review."""
@@ -48,25 +47,42 @@ class ReviewResult(BaseModel):
     findings: list[Finding]  # after filtering
     hidden: int = 0  # findings over `max_comments`
     not_reviewed: list[str] = []
-    warning: str | None = None
+    warnings: list[str] = []
     error: str | None = None  # the LLM failed; `findings` then holds only detected secrets
 
 
 def run(
-    repo: str, number: int, gh: GitHubClient, llm: LLMClient, llm_config: LLMConfig, bot_login: str
+    repo: str,
+    number: int,
+    gh: GitHubClient,
+    llm: LLMClient,
+    llm_config: LLMConfig,
+    bot_login: str,
+    *,
+    diff_only: bool = False,
 ) -> None:
     """Review a pull request and publish the result.
 
     An LLM failure is reported in the summary comment, so it never breaks the PR's CI.
     """
     pr = gh.get_pull_request(repo, number)
-    publish(repo, review_pull_request(repo, pr, gh, llm, llm_config), gh, llm_config, bot_login)
+    result = review_pull_request(repo, pr, gh, llm, llm_config, diff_only=diff_only)
+    publish(repo, result, gh, llm_config, bot_login)
 
 
 def review_pull_request(
-    repo: str, pr: PullRequest, gh: GitHubClient, llm: LLMClient, llm_config: LLMConfig
+    repo: str,
+    pr: PullRequest,
+    gh: GitHubClient,
+    llm: LLMClient,
+    llm_config: LLMConfig,
+    *,
+    diff_only: bool = False,
 ) -> ReviewResult:
-    """Produce a filtered review without writing anything to GitHub."""
+    """Produce a filtered review without writing anything to GitHub.
+
+    With `diff_only` the model can't look at the rest of the repository.
+    """
     # From the base branch: a PR must not be able to change its own review rules.
     config, warning = load_repo_config(gh.get_file(repo, CONFIG_PATH, pr.base_ref))
     changed = gh.get_files(repo, pr.number)
@@ -75,23 +91,33 @@ def review_pull_request(
     scanned = [redact_file(file) for file in files]
     secrets = [finding for _, findings in scanned for finding in findings]
     shown, cut = limit_files([file for file, _ in scanned])
+    warnings = [warning] if warning else []
     error: str | None = None
     shown_paths = {file.path for file in shown}
     if shown:
         safe_pr = pr.model_copy(update={"title": redact(pr.title), "body": redact(pr.body)})
-        try:
-            review = run_agent(
-                safe_pr,
-                shown,
-                llm,
-                config,
-                llm_config.max_input_tokens,
-                not_shown=[f.path for f in changed if f.path not in shown_paths],
-            )
-        except LLMError as exc:
-            log.error("review failed: %s", exc)
-            error = str(exc)
-            review = Review(summary="Only the check for secrets ran.", complete=False)
+        with tempfile.TemporaryDirectory(prefix="ai-review-") as folder:
+            toolbox = None
+            if not diff_only:
+                toolbox = _open_toolbox(repo, pr, gh, Path(folder))
+                if toolbox is None:
+                    warnings.append(
+                        "The repository could not be downloaded; only the diff was read."
+                    )
+            try:
+                review = run_agent(
+                    safe_pr,
+                    shown,
+                    llm,
+                    config,
+                    llm_config.max_input_tokens,
+                    toolbox,
+                    not_shown=[f.path for f in changed if f.path not in shown_paths],
+                )
+            except LLMError as exc:
+                log.error("review failed: %s", exc)
+                error = str(exc)
+                review = Review(summary="Only the check for secrets ran.", complete=False)
     else:
         review = Review(summary="No reviewable changes.")
     findings, hidden = filter_findings([*secrets, *review.findings], config.review)
@@ -102,9 +128,18 @@ def review_pull_request(
         findings=findings,
         hidden=hidden,
         not_reviewed=[*not_reviewed, *cut, *review.omitted],
-        warning=warning,
+        warnings=warnings,
         error=error,
     )
+
+
+def _open_toolbox(repo: str, pr: PullRequest, gh: GitHubClient, folder: Path) -> Toolbox | None:
+    try:
+        root = gh.download_tarball(repo, pr.head_sha, folder)
+    except GitHubError as exc:
+        log.warning("cannot download the repository: %s", exc)
+        return None
+    return Toolbox(root, lambda: gh.get_failed_job_log(repo, pr.head_sha))
 
 
 def select_files(files: list[FileDiff], ignore: list[str]) -> tuple[list[FileDiff], list[str]]:
@@ -156,7 +191,7 @@ def _secret_finding(path: str, group: list[Secret]) -> Finding:
     first = group[0]
     others = ", ".join(str(secret.line) for secret in group[1:21])
     confidence = first.confidence
-    if confidence < 1 and _TEST_PATH.search(path):
+    if confidence < 1 and TEST_PATH.search(path):
         confidence = 0.4  # made-up passwords are normal in tests; known token formats are not
     return Finding(
         path=path,
@@ -225,13 +260,13 @@ def render_summary(result: ReviewResult, not_inline: list[Finding], llm_config: 
         parts.append(
             f"### Not (fully) reviewed\n\n{paths}" + (f"\n- … and {more} more" if more > 0 else "")
         )
-    if result.warning:
-        parts.append(f"> ⚠️ {_clean(result.warning)}")
+    parts += [f"> ⚠️ {_clean(warning)}" for warning in result.warnings]
     usage = review.usage
     parts.append(
         _footer(
             llm_config,
             f"{usage.input_tokens + usage.output_tokens} tokens",
+            _count(usage.tool_calls, "tool call"),
             f"{usage.duration_s:.0f} s",
         )
     )

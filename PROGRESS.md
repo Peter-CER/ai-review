@@ -7,8 +7,8 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
 | 1 | Scaffold + core (config, models, diff, triggers, CI) | done |
 | 2 | GitHub connector | done |
 | 3 | MVP review (llm providers, diff-only agent, publish, `review` CLI) | done |
-| 4 | Agentic (tools, workspace, budgets) | next |
-| 5 | Action + triggers + commands (Docker, action.yml, dedup, explain/fix/help) | — |
+| 4 | Agentic (tools, workspace, budgets) | done |
+| 5 | Action + triggers + commands (Docker, action.yml, dedup, explain/fix/help) | next |
 | 6 | Eval + README | — |
 
 ## Phase 1 — done
@@ -40,7 +40,23 @@ Inline comments there came from the secret scan; a model finding has only been s
 - `review.py`: `run`, `review_pull_request` (no writes), `publish`, `render_summary`.
 - `cli.py`: `ai-reviewer review [--dry-run]`.
 
+## Phase 4 — done
+- `tools.py`: `Toolbox` with `read_file`, `search`, `find_tests`, `get_ci_log`; `search_worker.py`.
+- `agent.py`: tool loop, budgets (10 calls to the model, 25 tool calls, 150 s, input tokens), one last
+  chance to submit. `prompts/tools.md` is added only when tools are available.
+- `review.py`: downloads the PR head into a temp folder; `--diff-only` skips that.
+- Live dry runs on PR #3: 4 tool calls, 137k tokens, 27 s; diff-only 41k tokens, 25 s. Same findings, so
+  the benefit of tools is unproven until the phase 6 eval.
+
 ## Decisions
+- `tools.py` is separate from `agent.py` (SPEC had one module): together about 450 lines.
+- Search runs in a child process: the model picks the regex, and `re` can't be interrupted. `python -I`
+  and a script outside the workspace, so planted repository modules are never imported.
+- Files are redacted whole, then sliced: a key's body is only recognisable next to its BEGIN/END lines.
+- The tool list stays the same when the budget is used up; extra calls get an error result instead.
+- The diff gets at most half of the input budget when tools are available.
+- Budgets are checked between model calls, so a hanging call can overrun 150 s by its own timeout.
+- A failed repository download or CI log never fails the review.
 - Default provider is `gemini` (`gemini-helium`, medium reasoning): GitHub Models was retired on 2026-07-30.
   NVIDIA's free API works through `openai_compat`, but its terms allow testing only.
 - Redaction moved from phase 4 to 3, so unredacted code never reaches an LLM. Own module because the
@@ -106,8 +122,6 @@ Inline comments there came from the secret scan; a model finding has only been s
 
 ## Open questions
 - Gemini's free rate limits are only shown in AI Studio; `max_input_tokens` (100k) is a guess to check.
-- Gemini's `extra_content` thought-signature field is tested with a hand-written reply; the live dry run
-  needed no second turn, so replay against the real API is still unproven.
 - README (phase 6) must state the free tiers' limits, see SPEC §6.1.
 - Phase 4/5: `Explain.target` is raw comment text; resolve it under the workspace root only.
 - CI actions are tag-pinned; consider pinning to commit SHAs.
@@ -118,4 +132,4 @@ Inline comments there came from the secret scan; a model finding has only been s
   to `github-actions[bot]` when no `bot-login` input is given.
 
 ## Next step
-Phase 4: tools, workspace, budgets.
+Phase 5: `action` command, Dockerfile, `action.yml`, triggers, dedup, explain/fix/help.
