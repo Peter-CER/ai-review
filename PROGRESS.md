@@ -55,6 +55,8 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
   Pattern-based credential findings get confidence 0.7, known token formats 1.0.
 - The secret scan covers all files and its findings are posted even if the LLM fails.
 - Model text and paths are neutralised in Markdown (markers, @mentions, open fences).
+- The model is told the names of changed files it cannot see (ignored, unreadable, cut): the first live
+  run reported the ignored `uv.lock` as missing.
 - Phase 5 dedup must read only the last `ai-review:key` marker of a comment.
 - Empty environment values count as unset: a copied `.env.example` used to fail validation.
 - `Severity.rank`: StrEnum ordering is alphabetical, so filtering/sorting needs an explicit rank.
@@ -96,7 +98,8 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
 
 ## Open questions
 - Gemini's free rate limits are only shown in AI Studio; `max_input_tokens` (100k) is a guess to check.
-- Gemini's `extra_content` thought-signature field is tested with a hand-written reply, not a real one.
+- Gemini's `extra_content` thought-signature field is tested with a hand-written reply; the live dry run
+  needed no second turn, so replay against the real API is still unproven.
 - README (phase 6) must state the free tiers' limits, see SPEC §6.1.
 - Phase 4/5: `Explain.target` is raw comment text; resolve it under the workspace root only.
 - CI actions are tag-pinned; consider pinning to commit SHAs.

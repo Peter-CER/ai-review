@@ -65,16 +65,25 @@ def review_pull_request(
     """Produce a filtered review without writing anything to GitHub."""
     # From the base branch: a PR must not be able to change its own review rules.
     config, warning = load_repo_config(gh.get_file(repo, CONFIG_PATH, pr.base_ref))
-    files, not_reviewed = select_files(gh.get_files(repo, pr.number), config.ignore)
+    changed = gh.get_files(repo, pr.number)
+    files, not_reviewed = select_files(changed, config.ignore)
     # Scan every file: the size limit below would drop small config files first.
     scanned = [redact_file(file) for file in files]
     secrets = [finding for _, findings in scanned for finding in findings]
     shown, cut = limit_files([file for file, _ in scanned])
     error: str | None = None
+    shown_paths = {file.path for file in shown}
     if shown:
         safe_pr = pr.model_copy(update={"title": redact(pr.title), "body": redact(pr.body)})
         try:
-            review = run_agent(safe_pr, shown, llm, config, llm_config.max_input_tokens)
+            review = run_agent(
+                safe_pr,
+                shown,
+                llm,
+                config,
+                llm_config.max_input_tokens,
+                not_shown=[f.path for f in changed if f.path not in shown_paths],
+            )
         except LLMError as exc:
             log.error("review failed: %s", exc)
             error = str(exc)
@@ -97,7 +106,7 @@ def review_pull_request(
 def select_files(files: list[FileDiff], ignore: list[str]) -> tuple[list[FileDiff], list[str]]:
     """Annotated files to review, and paths whose diff is missing or unreadable.
 
-    Ignored files are dropped silently: the team asked for that.
+    Ignored files are not reported to the author: the team asked for that.
     """
     spec = pathspec.GitIgnoreSpec.from_lines(ignore)
     selected: list[FileDiff] = []

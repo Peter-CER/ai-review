@@ -159,6 +159,16 @@ def test_ignored_only_pr_skips_the_llm(api: Api) -> None:
     assert "No reviewable changes" in api.summary
 
 
+def test_model_is_told_about_files_it_cannot_see(api: Api) -> None:
+    api.files([file_json("app.py"), file_json("uv.lock"), file_json("broken.py", "garbage")])
+    llm = FakeLLM(submit(review_json()))
+    run_with(llm)
+    prompt = llm.requests[0][0]
+    assert isinstance(prompt, UserMessage)
+    assert "diff not shown (do not report as missing): 'uv.lock', 'broken.py'" in prompt.text
+    assert "uv.lock" not in api.summary
+
+
 def test_config_comes_from_the_base_branch_and_warns_if_invalid(api: Api) -> None:
     api.config.respond(text="nope: 1")
     run_with(FakeLLM(submit(review_json())))

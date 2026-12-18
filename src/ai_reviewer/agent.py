@@ -2,6 +2,7 @@
 
 import logging
 import time
+from collections.abc import Sequence
 from importlib.resources import files as package_files
 from string import Template
 
@@ -61,14 +62,19 @@ def run_agent(
     llm: LLMClient,
     config: RepoConfig,
     max_input_tokens: int,
+    not_shown: Sequence[str] = (),
 ) -> Review:
-    """Review already redacted `files`; the result is incomplete if the model never submits."""
+    """Review already redacted `files`; the result is incomplete if the model never submits.
+
+    `not_shown` are paths the PR also changes but whose diff is left out.
+    """
     started = time.monotonic()
     system = build_system_prompt(config)
     prompt, omitted = build_user_prompt(
         pr,
         files,
         max_chars=max_input_tokens * CHARS_PER_TOKEN - len(system) - RESERVED_CHARS,
+        not_shown=not_shown,
     )
     if prompt is None:
         log.warning("the token budget (%d) is too small for any of the diff", max_input_tokens)
@@ -117,7 +123,7 @@ def build_system_prompt(config: RepoConfig) -> str:
 
 
 def build_user_prompt(
-    pr: PullRequest, files: list[FileDiff], max_chars: int
+    pr: PullRequest, files: list[FileDiff], max_chars: int, not_shown: Sequence[str] = ()
 ) -> tuple[str | None, list[str]]:
     """Return the prompt and the paths whose diff did not fully fit into `max_chars`.
 
@@ -128,6 +134,10 @@ def build_user_prompt(
     listed = [f"- {f.path!r} ({f.status}, +{f.additions} -{f.deletions})" for f in files]
     if len(listed) > MAX_LISTED_FILES:
         listed = [*listed[:MAX_LISTED_FILES], f"- … and {len(files) - MAX_LISTED_FILES} more"]
+    if not_shown:
+        # Without this the model reports an ignored `uv.lock` as missing from the PR.
+        note = "Also changed, diff not shown (do not report as missing): "
+        listed.append((note + ", ".join(map(repr, not_shown)))[:MAX_OMITTED_NOTE_CHARS])
     head = "\n".join(
         [f"# Pull request: {pr.title}", "", body, "", "# Changed files", *listed, "", "# Diff", ""]
     )
