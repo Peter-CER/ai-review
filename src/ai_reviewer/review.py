@@ -1,0 +1,317 @@
+"""Review orchestration: load, redact, run the agent, filter, publish."""
+
+import hashlib
+import logging
+import re
+from collections import Counter
+
+import pathspec
+from pydantic import BaseModel
+
+from ai_reviewer.agent import run_agent
+from ai_reviewer.config import CONFIG_PATH, LLMConfig, ReviewOptions, load_repo_config
+from ai_reviewer.diff import DiffParseError, annotate
+from ai_reviewer.github import GitHubClient, GitHubError, InlineComment
+from ai_reviewer.llm import LLMClient, LLMError
+from ai_reviewer.models import (
+    Category,
+    FileDiff,
+    FileStatus,
+    Finding,
+    PullRequest,
+    Review,
+    Severity,
+)
+from ai_reviewer.redact import MASK, redact, redact_patch
+
+log = logging.getLogger(__name__)
+
+MAX_CHANGED_LINES = 1500
+MAX_FILES_IF_LARGE = 15
+# GitHub rejects comments over 65,536 characters; leave room for the other sections.
+MAX_FINDINGS_CHARS = 40_000
+MAX_LISTED_PATHS = 50
+MAX_PATH_CHARS = 200
+SUMMARY_MARKER = "<!-- ai-review:summary"
+
+
+class ReviewResult(BaseModel):
+    """Everything needed to publish or print a review."""
+
+    pr: PullRequest
+    files: list[FileDiff]
+    review: Review
+    findings: list[Finding]  # after filtering
+    hidden: int = 0  # findings over `max_comments`
+    not_reviewed: list[str] = []
+    warning: str | None = None
+    error: str | None = None  # the LLM failed; `findings` then holds only detected secrets
+
+
+def run(
+    repo: str, number: int, gh: GitHubClient, llm: LLMClient, llm_config: LLMConfig, bot_login: str
+) -> None:
+    """Review a pull request and publish the result.
+
+    An LLM failure is reported in the summary comment, so it never breaks the PR's CI.
+    """
+    pr = gh.get_pull_request(repo, number)
+    publish(repo, review_pull_request(repo, pr, gh, llm, llm_config), gh, llm_config, bot_login)
+
+
+def review_pull_request(
+    repo: str, pr: PullRequest, gh: GitHubClient, llm: LLMClient, llm_config: LLMConfig
+) -> ReviewResult:
+    """Produce a filtered review without writing anything to GitHub."""
+    # From the base branch: a PR must not be able to change its own review rules.
+    config, warning = load_repo_config(gh.get_file(repo, CONFIG_PATH, pr.base_ref))
+    files, not_reviewed = select_files(gh.get_files(repo, pr.number), config.ignore)
+    # Scan every file: the size limit below would drop small config files first.
+    scanned = [redact_file(file) for file in files]
+    secrets = [finding for _, findings in scanned for finding in findings]
+    shown, cut = limit_files([file for file, _ in scanned])
+    error: str | None = None
+    if shown:
+        safe_pr = pr.model_copy(update={"title": redact(pr.title), "body": redact(pr.body)})
+        try:
+            review = run_agent(safe_pr, shown, llm, config, llm_config.max_input_tokens)
+        except LLMError as exc:
+            log.error("review failed: %s", exc)
+            error = str(exc)
+            review = Review(summary="Only the check for secrets ran.", complete=False)
+    else:
+        review = Review(summary="No reviewable changes.")
+    findings, hidden = filter_findings([*secrets, *review.findings], config.review)
+    return ReviewResult(
+        pr=pr,
+        files=files,
+        review=review,
+        findings=findings,
+        hidden=hidden,
+        not_reviewed=[*not_reviewed, *cut, *review.omitted],
+        warning=warning,
+        error=error,
+    )
+
+
+def select_files(files: list[FileDiff], ignore: list[str]) -> tuple[list[FileDiff], list[str]]:
+    """Annotated files to review, and paths whose diff is missing or unreadable.
+
+    Ignored files are dropped silently: the team asked for that.
+    """
+    spec = pathspec.GitIgnoreSpec.from_lines(ignore)
+    selected: list[FileDiff] = []
+    skipped: list[str] = []
+    for file in files:
+        if spec.match_file(file.path):
+            continue
+        if file.patch is None and file.changed_lines > 0:
+            skipped.append(file.path)  # GitHub leaves out very large text diffs
+            continue
+        try:
+            selected.append(annotate(file))
+        except DiffParseError as exc:
+            log.warning("cannot parse the diff of %r: %s", file.path, exc)
+            skipped.append(file.path)
+    return selected, skipped
+
+
+def limit_files(files: list[FileDiff]) -> tuple[list[FileDiff], list[str]]:
+    """For a very large PR, keep only the largest files; also return the paths left out."""
+    if sum(f.changed_lines for f in files) <= MAX_CHANGED_LINES:
+        return files, []
+    by_size = sorted(files, key=lambda f: f.changed_lines, reverse=True)
+    return by_size[:MAX_FILES_IF_LARGE], [f.path for f in by_size[MAX_FILES_IF_LARGE:]]
+
+
+def redact_file(file: FileDiff) -> tuple[FileDiff, list[Finding]]:
+    """Mask secrets in a file's patch; report those in added lines, never with their value."""
+    if file.patch is None:
+        return file, []
+    if file.status is FileStatus.REMOVED:
+        return file.model_copy(update={"patch": ""}), []  # deleted content is never shown
+    patch, secrets = redact_patch(file.patch)
+    findings = [
+        Finding(
+            path=file.path,
+            start_line=secret.line,
+            end_line=secret.line,
+            severity=Severity.CRITICAL,
+            category=Category.SECURITY,
+            title=f"Possible {secret.kind} committed",
+            body=f"This line looks like it contains a {secret.kind}. If it is real, revoke it now: "
+            "it stays in the git history even after it is removed. Load it from the environment "
+            "or a secret store instead.",
+            confidence=secret.confidence,
+        )
+        for secret in secrets
+    ]
+    return file.model_copy(update={"patch": patch}), findings
+
+
+def filter_findings(findings: list[Finding], options: ReviewOptions) -> tuple[list[Finding], int]:
+    """Apply the thresholds, sort by severity then confidence, and cap the number.
+
+    Returns the kept findings and how many were cut by `max_comments`.
+    """
+    kept = [
+        f
+        for f in findings
+        if f.severity.rank >= options.min_severity.rank and f.confidence >= options.min_confidence
+    ]
+    kept.sort(key=lambda f: (f.severity.rank, f.confidence), reverse=True)
+    return kept[: options.max_comments], max(0, len(kept) - options.max_comments)
+
+
+def publish(
+    repo: str, result: ReviewResult, gh: GitHubClient, llm_config: LLMConfig, bot_login: str
+) -> None:
+    """Post findings on changed lines as one review; the rest go into the summary comment."""
+    pr = result.pr
+    commentable = {file.path: file.commentable_lines for file in result.files}
+    inline: list[Finding] = []
+    rest: list[Finding] = []
+    for finding in result.findings:
+        lines = commentable.get(finding.path, frozenset())
+        fits = all(n in lines for n in range(finding.start_line, finding.end_line + 1))
+        (inline if fits else rest).append(finding)
+    if inline:
+        body = f"AI review: {_count(len(inline), 'inline comment')}. See the summary comment."
+        try:
+            gh.create_review(repo, pr.number, pr.head_sha, [_inline(f) for f in inline], body)
+        except GitHubError as exc:
+            if exc.status != 422:
+                raise
+            # GitHub rejects the whole review for one bad line; don't lose the findings.
+            log.warning("GitHub rejected the inline comments: %s", exc)
+            inline, rest = [], result.findings
+    _upsert_summary(repo, pr, gh, render_summary(result, rest, llm_config), bot_login)
+
+
+def render_summary(result: ReviewResult, not_inline: list[Finding], llm_config: LLMConfig) -> str:
+    """The summary comment's Markdown, without its marker."""
+    review = result.review
+    parts = ["## AI review", _verdict(result), _clean(review.summary)]
+    if not_inline:
+        parts.append(_finding_list(not_inline))
+    if result.hidden:
+        parts.append(f"{_count(result.hidden, 'more finding')} hidden by `max_comments`.")
+    if result.not_reviewed:
+        paths = "\n".join(f"- {_code(path)}" for path in result.not_reviewed[:MAX_LISTED_PATHS])
+        more = len(result.not_reviewed) - MAX_LISTED_PATHS
+        parts.append(
+            f"### Not (fully) reviewed\n\n{paths}" + (f"\n- … and {more} more" if more > 0 else "")
+        )
+    if result.warning:
+        parts.append(f"> ⚠️ {_clean(result.warning)}")
+    usage = review.usage
+    parts.append(
+        _footer(
+            llm_config,
+            f"{usage.input_tokens + usage.output_tokens} tokens",
+            f"{usage.duration_s:.0f} s",
+        )
+    )
+    return "\n\n".join(parts)
+
+
+def finding_key(finding: Finding) -> str:
+    """Stable id of a finding, so a later run can recognise its own comment."""
+    text = f"{finding.path}|{finding.category}|{finding.title}"
+    return hashlib.sha1(text.encode(), usedforsecurity=False).hexdigest()[:10]
+
+
+def _inline(finding: Finding) -> InlineComment:
+    body = (
+        f"**{finding.severity} · {finding.category}** — {_clean(finding.title)}\n\n"
+        f"{_clean(finding.body)}"
+    )
+    # The model only saw the mask, so applying such a suggestion would break the file.
+    # A marker inside one could pass for our own key.
+    if finding.suggestion is not None and not any(
+        text in finding.suggestion for text in (MASK, "<!-- ai-review")
+    ):
+        fence = "```"
+        while fence in finding.suggestion:
+            fence += "`"
+        code = finding.suggestion.removesuffix("\n")
+        body += f"\n\n{fence}suggestion\n{code}\n{fence}"
+    body += f"\n\n<!-- ai-review:key={finding_key(finding)} -->"
+    multiline = finding.start_line < finding.end_line
+    return InlineComment(
+        path=finding.path,
+        line=finding.end_line,
+        start_line=finding.start_line if multiline else None,
+        body=body,
+    )
+
+
+def _verdict(result: ReviewResult) -> str:
+    if result.error:
+        return f"**Review failed:** {_clean(result.error)}"
+    if not result.files:
+        return "**Nothing was reviewed.**"
+    if not result.review.complete:
+        return "**Incomplete review.**"
+    if not result.findings:
+        return "**No issues found.**"
+    counts = Counter(f.severity for f in result.findings)
+    listed = ", ".join(
+        f"{counts[severity]} {severity}" for severity in Severity if counts[severity]
+    )
+    return f"**{_count(len(result.findings), 'finding')}:** {listed}"
+
+
+def _footer(llm_config: LLMConfig, *stats: str) -> str:
+    return f"<sub>{' · '.join([f'{llm_config.provider} / {llm_config.model}', *stats])}</sub>"
+
+
+def _upsert_summary(
+    repo: str, pr: PullRequest, gh: GitHubClient, body: str, bot_login: str
+) -> None:
+    marked = f"{body}\n\n{SUMMARY_MARKER} sha={pr.head_sha} -->"
+    gh.upsert_issue_comment(repo, pr.number, SUMMARY_MARKER, marked, author=bot_login)
+
+
+def _finding_list(findings: list[Finding]) -> str:
+    text = "### Findings without an inline comment\n"
+    for i, f in enumerate(findings):
+        item = (
+            f"\n- **{f.severity}** {_code(f.path)} line {f.start_line} — **{_clean(f.title)}**\n\n"
+            + _indent(_clean(f.body))
+        )
+        if len(text) + len(item) > MAX_FINDINGS_CHARS:
+            return f"{text}\n- … and {len(findings) - i} more"
+        text += item
+    return text
+
+
+_CODE_OR_MENTION = re.compile(r"(```.*?```|`[^`\n]+`)|(?<![\w`])@(?=\w)", re.DOTALL)
+
+
+def _clean(text: str) -> str:
+    """Make model text safe to embed: a PR can steer it.
+
+    Prevents forged HTML comment markers, @mentions that notify people, and an unclosed code fence
+    that would swallow whatever follows.
+    """
+    text = text.replace("<!--", "<\u200b!--")
+    text = _CODE_OR_MENTION.sub(lambda m: m[1] or "@\u200b", text)
+    if sum(line.lstrip().startswith("```") for line in text.split("\n")) % 2:
+        text += "\n```"
+    return text
+
+
+def _code(path: str) -> str:
+    """A path as inline code. Both the model and PR authors can choose odd names."""
+    shown = path if path.isprintable() else repr(path)
+    shown = shown.replace("<!--", "<\u200b!--").replace("`", "'")
+    return f"`{shown[:MAX_PATH_CHARS]}`"
+
+
+def _indent(text: str) -> str:
+    return "\n".join(f"  {line}" if line else "" for line in text.split("\n"))
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"

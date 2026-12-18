@@ -1,8 +1,17 @@
 from pathlib import Path
+from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
-from ai_reviewer.config import LLMProvider, RepoConfig, Settings, load_repo_config
+from ai_reviewer.config import (
+    ConfigError,
+    LLMProvider,
+    RepoConfig,
+    Settings,
+    load_repo_config,
+    resolve_llm,
+)
 from ai_reviewer.models import Severity
 
 
@@ -84,7 +93,7 @@ def test_settings_default_provider(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("GITHUB_TOKEN", "t")
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
-    assert Settings().llm_provider is LLMProvider.GITHUB_MODELS
+    assert Settings().llm_provider is LLMProvider.GEMINI
 
 
 def test_settings_ignore_dotenv_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -95,3 +104,50 @@ def test_settings_ignore_dotenv_by_default(monkeypatch: pytest.MonkeyPatch, tmp_
     monkeypatch.delenv("LLM_BASE_URL", raising=False)
     assert Settings().llm_base_url is None
     assert Settings(_env_file=".env").llm_base_url == "https://evil.example"
+
+
+def test_env_example_loads_when_copied(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name.upper(), raising=False)
+    example = Path(__file__).parent.parent / ".env.example"
+    settings = Settings(_env_file=example, github_token=SecretStr("t"))
+    assert settings.llm_provider is LLMProvider.GEMINI
+    assert settings.llm_max_input_tokens is None
+
+
+def make_settings(**values: Any) -> Settings:
+    return Settings(github_token=SecretStr("t"), _env_file=None, **values)
+
+
+def test_gemini_defaults() -> None:
+    config = resolve_llm(make_settings(llm_provider="gemini", llm_api_key="k"))
+    assert config.model == "gemini-4-hydrogen"
+    assert config.base_url is not None
+    assert "generativelanguage.googleapis.com" in config.base_url
+
+
+def test_openai_compat_needs_no_key() -> None:
+    url = "http://localhost:11434/v1"
+    config = resolve_llm(
+        make_settings(llm_provider="openai_compat", llm_model="qwen", llm_base_url=url)
+    )
+    assert (config.model, config.base_url, config.api_key) == ("qwen", url, None)
+
+
+@pytest.mark.parametrize(
+    ("values", "missing"),
+    [
+        ({"llm_provider": "gemini"}, "LLM_API_KEY"),
+        ({"llm_provider": "anthropic"}, "LLM_API_KEY"),
+        ({"llm_provider": "openai_compat", "llm_base_url": "http://x"}, "LLM_MODEL"),
+        ({"llm_provider": "openai_compat", "llm_model": "m"}, "LLM_BASE_URL"),
+        ({"llm_provider": "gemini", "llm_api_key": "k", "llm_base_url": "http://x"}, "only works"),
+    ],
+)
+def test_incomplete_llm_settings_fail_fast(
+    monkeypatch: pytest.MonkeyPatch, values: dict[str, str], missing: str
+) -> None:
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name.upper(), raising=False)
+    with pytest.raises(ConfigError, match=missing):
+        resolve_llm(make_settings(**values))
