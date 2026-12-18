@@ -6,8 +6,8 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
 |---|---|---|
 | 1 | Scaffold + core (config, models, diff, triggers, CI) | done |
 | 2 | GitHub connector | done |
-| 3 | MVP review (llm providers, diff-only agent, publish, `review` CLI) | code done, live check pending |
-| 4 | Agentic (tools, workspace, budgets, redaction) | — |
+| 3 | MVP review (llm providers, diff-only agent, publish, `review` CLI) | done |
+| 4 | Agentic (tools, workspace, budgets) | next |
 | 5 | Action + triggers + commands (Docker, action.yml, dedup, explain/fix/help) | — |
 | 6 | Eval + README | — |
 
@@ -29,7 +29,10 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
   404, rate limits, redirects without the token, unsafe tarballs (`..`, absolute, escaping symlinks,
   two roots, hardlinks), size caps, write-retry policy, unsafe `get_file` paths. 179 tests passing.
 
-## Phase 3 — code done, live check on a real PR pending
+## Phase 3 — done
+Checked live on PR #3: inline comments and an updated summary, 28 s with `gemini-helium`.
+Inline comments there came from the secret scan; a model finding has only been seen in a dry run.
+
 - `config.py`: `resolve_llm(settings) -> LLMConfig` with one preset per provider; `ConfigError`.
 - `redact.py`: `redact(text)` and `redact_patch(patch) -> (masked patch, secrets in added lines)`.
 - `llm.py`: `LLMClient`, `AnthropicClient`, `OpenAICompatClient`, `LLMError` / `LLMRateLimitError`.
@@ -115,5 +118,4 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
   to `github-actions[bot]` when no `bot-login` input is given.
 
 ## Next step
-Run `ai-reviewer review` on a real test PR (needs `LLM_API_KEY` in `.env`), then phase 4: tools,
-workspace, budgets.
+Phase 4: tools, workspace, budgets.
