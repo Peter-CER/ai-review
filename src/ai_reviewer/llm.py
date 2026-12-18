@@ -104,7 +104,8 @@ class AnthropicClient:
                 tools=[
                     {"name": t.name, "description": t.description, "input_schema": t.input_schema}
                     for t in tools
-                ],
+                ]
+                or anthropic.omit,
             )
         except anthropic.RateLimitError as exc:
             raise LLMRateLimitError from exc
@@ -169,7 +170,8 @@ class OpenAICompatClient:
                         },
                     }
                     for t in tools
-                ],
+                ]
+                or openai.omit,  # an empty list is an error for some APIs
             )
         except openai.RateLimitError as exc:
             raise LLMRateLimitError from exc

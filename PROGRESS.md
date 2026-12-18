@@ -8,8 +8,8 @@ Phases from SPEC §8. Each phase ends with ruff + mypy + pytest green.
 | 2 | GitHub connector | done |
 | 3 | MVP review (llm providers, diff-only agent, publish, `review` CLI) | done |
 | 4 | Agentic (tools, workspace, budgets) | done |
-| 5 | Action + triggers + commands (Docker, action.yml, dedup, explain/fix/help) | next |
-| 6 | Eval + README | — |
+| 5 | Action + triggers + commands (Docker, action.yml, dedup, explain/fix/help) | done |
+| 6 | Eval + README | next |
 
 ## Phase 1 — done
 - `pyproject.toml` (hatchling, src layout, ruff 100 cols, mypy strict + pydantic plugin), `uv.lock`,
@@ -48,7 +48,24 @@ Inline comments there came from the secret scan; a model finding has only been s
 - Live dry runs on PR #3: 4 tool calls, 137k tokens, 27 s; diff-only 41k tokens, 25 s. Same findings, so
   the benefit of tools is unproven until the phase 6 eval.
 
+## Phase 5 — done
+Checked live on PR #1 of `Peter-CER/ai-review-test` (private; 4 planted bugs, all found, 12 s):
+auto, `/ai review`, `/ai explain`, `/ai fix`, `/ai help`; a push repeated no comment; a reviewed commit was
+skipped and a failed one retried. The label started a review, but that run hit Gemini's rate limit.
+Not tested live: `reviewer` mode (needs a second GitHub account), forks, users without write access.
+
+- `cli.py action`: event → fork check → config from the base branch → `decide` → permission → 👀 → run.
+- `commands.py`: explain, fix, help. `triggers.read_event`: which PR and comment an event is about.
+- `review.py`: skips findings that already have a comment; `auto` skips commits already reviewed.
+- `Dockerfile`, `action.yml`, this repository's workflow and `.ai-review.yml` (label mode on).
+
 ## Decisions
+- `commands.py` is separate from `review.py`: that one is already over 400 lines.
+- Dedup also matches the same category within 3 lines, because titles vary between runs. A different
+  problem of that category right next to an old comment is therefore only listed in the summary.
+- `/ai explain <path>` works for files matched by `ignore` too: someone asked for that file.
+- `/ai fix` refuses lines that are masked or too long to show in full: its replacement would lose data.
+- A failed or incomplete review is marked as such, so `auto` mode tries that commit again.
 - `tools.py` is separate from `agent.py` (SPEC had one module): together about 450 lines.
 - Search runs in a child process: the model picks the regex, and `re` can't be interrupted. `python -I`
   and a script outside the workspace, so planted repository modules are never imported.
@@ -75,7 +92,6 @@ Inline comments there came from the secret scan; a model finding has only been s
 - LLM errors show only the HTTP status and a hint: provider messages can quote the request.
 - A 422 on the inline review moves all findings to the summary instead of losing them.
 - Suggestions containing `[REDACTED]` are dropped: applying one would overwrite the real code.
-- Comment keys are already written; skipping known ones (dedup) is phase 5, so re-runs repeat comments.
 - Old and new sides of a diff are scanned for secrets separately: in a replaced key, the removed END
   line would otherwise end the block early and leak the new key.
 - Masking is broader than reporting; letters-only values ("password") are masked, not reported.
@@ -84,7 +100,7 @@ Inline comments there came from the secret scan; a model finding has only been s
 - Model text and paths are neutralised in Markdown (markers, @mentions, open fences).
 - The model is told the names of changed files it cannot see (ignored, unreadable, cut): the first live
   run reported the ignored `uv.lock` as missing.
-- Phase 5 dedup must read only the last `ai-review:key` marker of a comment.
+- Dedup reads only an `ai-review:key` marker at the very end of a comment: earlier text is the model's.
 - Empty environment values count as unset: a copied `.env.example` used to fail validation.
 - `Severity.rank`: StrEnum ordering is alphabetical, so filtering/sorting needs an explicit rank.
 - Diff parsing is driven by hunk counts, not line prefixes: a removed `-- comment` line would
@@ -125,14 +141,11 @@ Inline comments there came from the secret scan; a model finding has only been s
 
 ## Open questions
 - Gemini's free rate limits are only shown in AI Studio; `max_input_tokens` (100k) is a guess to check.
+- Several reviews within a minute hit the free rate limit, and the SDK's retries give up after about 2 s.
+  Consider waiting longer on a 429. A failed re-run also replaces the summary of an earlier good review.
 - README (phase 6) must state the free tiers' limits, see SPEC §6.1.
-- Phase 4/5: `Explain.target` is raw comment text; resolve it under the workspace root only.
 - CI actions are tag-pinned; consider pinning to commit SHAs.
 - `Help` has no `reply_to`, so `/ai help` in a review thread answers as a PR comment (per SPEC).
-  Revisit in phase 5 if replying in the thread reads better.
-
-- `get_authenticated_login` (`GET /user`) fails with the Actions `GITHUB_TOKEN`; phase 5 falls back
-  to `github-actions[bot]` when no `bot-login` input is given.
 
 ## Next step
-Phase 5: `action` command, Dockerfile, `action.yml`, triggers, dedup, explain/fix/help.
+Phase 6: eval and README.

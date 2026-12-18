@@ -241,6 +241,11 @@ TOOL_SPECS = [
 ]
 
 
+def number_lines(lines: list[str], start: int, end: int) -> str:
+    """Lines `start` to `end`, numbered as in `read_file`."""
+    return "\n".join(_row(n, lines[n - 1]) for n in range(start, end + 1))
+
+
 def describe_errors(exc: ValidationError) -> str:
     """Validation errors as one line for the model."""
     errors = [

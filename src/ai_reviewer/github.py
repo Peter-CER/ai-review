@@ -65,7 +65,10 @@ class Comment(BaseModel):
     author: str
     body: str
     path: str | None = None
-    line: int | None = None
+    line: int | None = None  # None if the line is no longer part of the diff
+    start_line: int | None = None
+    side: Literal["LEFT", "RIGHT"] | None = None  # LEFT: a line of the old file
+    start_side: Literal["LEFT", "RIGHT"] | None = None
     in_reply_to_id: int | None = None
 
 
@@ -86,9 +89,14 @@ class _ApiUser(BaseModel):
     login: str
 
 
+class _ApiRepo(BaseModel):
+    full_name: str
+
+
 class _ApiRef(BaseModel):
     ref: str
     sha: str
+    repo: _ApiRepo | None = None  # null if the fork was deleted
 
 
 class _ApiPull(BaseModel):
@@ -112,10 +120,13 @@ class _ApiFile(BaseModel):
 
 class _ApiComment(BaseModel):
     id: int
-    user: _ApiUser
+    user: _ApiUser | None = None  # null for deleted accounts
     body: str | None = None
     path: str | None = None
     line: int | None = None
+    start_line: int | None = None
+    side: Literal["LEFT", "RIGHT"] | None = None
+    start_side: Literal["LEFT", "RIGHT"] | None = None
     in_reply_to_id: int | None = None
 
 
@@ -190,6 +201,7 @@ class GitHubClient:
             head_sha=pull.head.sha,
             base_ref=pull.base.ref,
             base_sha=pull.base.sha,
+            from_fork=pull.head.repo != pull.base.repo,
         )
 
     def get_files(self, repo: str, number: int) -> list[FileDiff]:
@@ -294,6 +306,10 @@ class GitHubClient:
         response = self._request("POST", f"/repos/{repo}/pulls/{number}/reviews", json=payload)
         return _parse(_ApiId, response.json()).id
 
+    def create_issue_comment(self, repo: str, number: int, body: str) -> int:
+        path = f"/repos/{repo}/issues/{number}/comments"
+        return _parse(_ApiId, self._request("POST", path, json={"body": body}).json()).id
+
     def upsert_issue_comment(
         self, repo: str, number: int, marker: str, body: str, *, author: str
     ) -> int:
@@ -313,10 +329,7 @@ class GitHubClient:
             None,
         )
         if existing is None:
-            response = self._request(
-                "POST", f"/repos/{repo}/issues/{number}/comments", json={"body": body}
-            )
-            return _parse(_ApiId, response.json()).id
+            return self.create_issue_comment(repo, number, body)
         self._request("PATCH", f"/repos/{repo}/issues/comments/{existing.id}", json={"body": body})
         return existing.id
 
@@ -337,10 +350,13 @@ class GitHubClient:
             yield Comment(
                 id=raw.id,
                 kind=kind,
-                author=raw.user.login,
+                author=raw.user.login if raw.user else "ghost",
                 body=raw.body or "",
                 path=raw.path,
                 line=raw.line,
+                start_line=raw.start_line,
+                side=raw.side,
+                start_side=raw.start_side,
                 in_reply_to_id=raw.in_reply_to_id,
             )
 

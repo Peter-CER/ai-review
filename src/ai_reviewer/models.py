@@ -53,6 +53,7 @@ class PullRequest(BaseModel):
     head_sha: str
     base_ref: str
     base_sha: str
+    from_fork: bool = False
 
 
 class FileDiff(BaseModel):

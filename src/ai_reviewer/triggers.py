@@ -1,6 +1,6 @@
 """Decide what to do for a GitHub event: pure functions, no I/O.
 
-Permission checks for commands happen later in `review.run`, because they need the API.
+Permission checks for commands happen later in `cli.py`, because they need the API.
 """
 
 import logging
@@ -9,6 +9,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from ai_reviewer.config import RepoConfig
+from ai_reviewer.github import CommentKind
 from ai_reviewer.models import Action, Explain, Fix, FullReview, Help
 
 log = logging.getLogger(__name__)
@@ -43,6 +44,7 @@ class _Comment(BaseModel):
     body: str = ""
     path: str | None = None
     line: int | None = None
+    side: str | None = None  # LEFT: `line` counts in the old file
     in_reply_to_id: int | None = None
 
 
@@ -66,6 +68,60 @@ class _ReviewCommentEvent(BaseModel):
     sender: _User
     pull_request: _PullRequest
     comment: _Comment
+
+
+class _Repository(BaseModel):
+    full_name: str
+
+
+class _AnyEvent(BaseModel):
+    """The parts that the supported events share."""
+
+    action: str
+    sender: _User
+    repository: _Repository
+    pull_request: _PullRequest | None = None
+    issue: _Issue | None = None
+    comment: _Comment | None = None
+
+
+class Event(BaseModel):
+    """What the caller must know about an event before and besides `decide`."""
+
+    repo: str
+    pr_number: int
+    auto: bool = False  # may fire again for a commit that was already reviewed
+    author: str
+    comment_id: int | None = None  # set for comments, which may be commands
+    comment_kind: CommentKind = CommentKind.ISSUE
+
+
+def read_event(event_name: str, payload: dict[str, Any]) -> Event | None:
+    """The PR an event belongs to, or None if it can't concern the bot."""
+    if event_name not in {"pull_request", "issue_comment", "pull_request_review_comment"}:
+        log.info("ignoring unsupported event %s", event_name)
+        return None
+    try:
+        raw = _AnyEvent.model_validate(payload)
+    except ValidationError as exc:
+        log.warning("ignoring malformed %s payload: %d error(s)", event_name, exc.error_count())
+        return None
+    if raw.pull_request is not None:
+        number = raw.pull_request.number
+    elif raw.issue is not None and raw.issue.pull_request is not None:
+        number = raw.issue.number
+    else:
+        log.info("ignoring a comment on an ordinary issue")
+        return None
+    is_review_comment = event_name == "pull_request_review_comment"
+    return Event(
+        repo=raw.repository.full_name,
+        pr_number=number,
+        auto=event_name == "pull_request" and raw.action in AUTO_ACTIONS,
+        author=raw.sender.login,
+        comment_id=raw.comment.id if raw.comment else None,
+        comment_kind=CommentKind.REVIEW if is_review_comment else CommentKind.ISSUE,
+    )
 
 
 def decide(
@@ -159,7 +215,9 @@ def _on_review_comment(event: _ReviewCommentEvent, config: RepoConfig) -> Action
             return FullReview(pr_number=pr_number)
         case ("explain", args):
             target = args or _comment_location(comment)
-            return Explain(pr_number=pr_number, target=target, reply_to=comment.id)
+            # Replies must target the thread's first comment.
+            reply_to = comment.in_reply_to_id or comment.id
+            return Explain(pr_number=pr_number, target=target, reply_to=reply_to)
         # A fix needs the thread's root comment (the finding being fixed).
         case ("fix", _) if comment.in_reply_to_id is not None:
             return Fix(pr_number=pr_number, comment_id=comment.in_reply_to_id)
@@ -170,7 +228,8 @@ def _on_review_comment(event: _ReviewCommentEvent, config: RepoConfig) -> Action
 def _comment_location(comment: _Comment) -> str | None:
     if comment.path is None:
         return None
-    return comment.path if comment.line is None else f"{comment.path}:{comment.line}"
+    in_new_file = comment.line is not None and comment.side != "LEFT"
+    return comment.path if not in_new_file else f"{comment.path}:{comment.line}"
 
 
 def parse_command(body: str, prefix: str) -> tuple[str, str] | None:

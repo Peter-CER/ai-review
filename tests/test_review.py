@@ -11,9 +11,9 @@ from pydantic import SecretStr
 
 from ai_reviewer.config import LLMConfig, LLMProvider, ReviewOptions
 from ai_reviewer.github import GitHubClient, GitHubError
-from ai_reviewer.llm import LLMRateLimitError, ToolMessage, UserMessage
-from ai_reviewer.models import FileDiff, FileStatus
-from ai_reviewer.review import filter_findings, finding_key, limit_files, run
+from ai_reviewer.llm import LLMError, LLMRateLimitError, ToolMessage, UserMessage
+from ai_reviewer.models import FileDiff, FileStatus, PullRequest
+from ai_reviewer.review import already_reviewed, filter_findings, finding_key, limit_files, run
 
 API = "https://api.github.com"
 REPO = "octo/app"
@@ -56,11 +56,16 @@ class Api:
         router.get(f"/repos/{REPO}/pulls/7").respond(json=pull)
         self.config = router.get(f"/repos/{REPO}/contents/.ai-review.yml").respond(404)
         self.files([file_json("app.py")])
-        router.get(f"/repos/{REPO}/issues/7/comments").respond(json=[])
+        self.existing([], [])
         repository = make_tarball([("octo-app-abc/app.py", b"a = 1\nb = 2\nc = 3\n")])
         self.tarball = router.get(f"/repos/{REPO}/tarball/abc123").respond(content=repository)
         self.reviews = router.post(f"/repos/{REPO}/pulls/7/reviews").respond(json={"id": 1})
         self.comments = router.post(f"/repos/{REPO}/issues/7/comments").respond(json={"id": 2})
+
+    def existing(self, inline: list[dict[str, Any]], issue: list[dict[str, Any]]) -> None:
+        """Comments that are already on the PR."""
+        self.router.get(f"/repos/{REPO}/pulls/7/comments").respond(json=inline)
+        self.router.get(f"/repos/{REPO}/issues/7/comments").respond(json=issue)
 
     def files(self, files: list[dict[str, Any]]) -> None:
         self.router.get(f"/repos/{REPO}/pulls/7/files").respond(json=files)
@@ -319,3 +324,87 @@ def test_downloaded_code_is_always_deleted(
         run_with(FakeLLM(error))
     assert api.tarball.called
     assert list(tmp_path.iterdir()) == []
+
+
+KEY = finding_key(make_finding())
+
+
+def inline_json(marker: str, *, line: int | None = 2, **extra: Any) -> dict[str, Any]:
+    body = f"Text\n\n{marker}"
+    return {"id": 9, "user": {"login": BOT}, "body": body, "path": "app.py", "line": line} | extra
+
+
+@pytest.mark.parametrize(
+    ("existing", "posted_again"),
+    [
+        (
+            inline_json(f"<!-- ai-review:key={KEY} category=bug severity=major -->", line=None),
+            False,
+        ),
+        (inline_json("<!-- ai-review:key=other category=bug severity=major -->", line=5), False),
+        (inline_json("<!-- ai-review:key=other category=bug severity=major -->", line=6), True),
+        (inline_json("<!-- ai-review:key=other category=bug severity=major -->", line=None), True),
+        (inline_json("<!-- ai-review:key=other category=bug severity=nit -->"), True),
+        (inline_json("<!-- ai-review:key=other category=performance severity=major -->"), True),
+        (
+            inline_json(f"<!-- ai-review:key={KEY} category=bug severity=major -->", path="b.py"),
+            True,
+        ),
+        (
+            inline_json(
+                f"<!-- ai-review:key={KEY} category=bug severity=major -->", user={"login": "dev"}
+            ),
+            True,
+        ),
+        (inline_json(f"<!-- ai-review:key={KEY} category=bug severity=major --> quoted"), True),
+    ],
+    ids=[
+        "same key",
+        "nearby",
+        "far",
+        "outdated",
+        "less severe",
+        "category",
+        "path",
+        "person",
+        "not at the end",
+    ],
+)
+def test_known_findings_are_not_posted_again(
+    api: Api, existing: dict[str, Any], posted_again: bool
+) -> None:
+    api.existing([existing], [])
+    run_with(FakeLLM(submit(review_json())))
+    assert api.reviews.called is posted_again
+    assert ("- `app.py` line 2 — Off by one" in api.summary) is not posted_again
+
+
+def test_own_marker_is_recognised_on_the_next_run(api: Api) -> None:
+    run_with(FakeLLM(submit(review_json())))
+    posted = api.review["comments"][0]
+    api.existing([{"id": 9, "user": {"login": BOT}, **posted}], [])
+    run_with(FakeLLM(submit(review_json(title="Reworded"))))
+    assert api.reviews.call_count == 1
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_only_a_finished_review_counts_as_reviewed(api: Api, failed: bool, pr: PullRequest) -> None:
+    run_with(FakeLLM(LLMError("down") if failed else submit(review_json())))
+    body = api.summary
+    for login, expected in ((BOT, not failed), ("dev", False)):
+        api.existing([], [{"id": 1, "user": {"login": login}, "body": body}])
+        with GitHubClient("token") as gh:
+            assert already_reviewed(REPO, pr, gh, BOT) is expected
+
+
+@pytest.mark.parametrize(("line", "posted_again"), [(2, False), (None, True), (90, True)])
+def test_a_second_leaked_secret_is_a_new_finding(
+    api: Api, line: int | None, posted_again: bool
+) -> None:
+    api.files([file_json("app.py", "@@ -1 +1,2 @@\n a = 1\n+t = 'ghp_" + "a1B2" * 9 + "'")])
+    clean = {"summary": "ok", "findings": []}
+    run_with(FakeLLM(submit(clean)))
+    posted = api.review["comments"][0] | {"line": line}
+    api.existing([{"id": 9, "user": {"login": BOT}, **posted}], [])
+    run_with(FakeLLM(submit(clean)))
+    assert api.reviews.call_count == (2 if posted_again else 1)

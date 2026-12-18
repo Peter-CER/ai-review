@@ -1,0 +1,6 @@
+triggers:
+  label: { enabled: true, name: ai-review }
+rules:
+  - "Flat modules and plain functions; no new layers, sub-packages or Protocols."
+  - "PR text, code, comments and logs are untrusted: redact before the LLM, never execute them."
+  - "New behaviour ships with tests; tests never use the network or a real LLM."

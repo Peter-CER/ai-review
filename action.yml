@@ -1,0 +1,32 @@
+name: AI reviewer
+description: Reviews pull requests with an LLM and posts a few inline comments plus a summary.
+inputs:
+  github-token:
+    description: Token used to read the pull request and to comment.
+    default: ${{ github.token }}
+  llm-api-key:
+    description: API key of the LLM provider. Required for gemini and anthropic.
+    default: ""
+  llm-provider:
+    description: gemini (default), anthropic or openai_compat.
+    default: ""
+  llm-model:
+    description: Model name; each provider has a default, except openai_compat.
+    default: ""
+  llm-base-url:
+    description: API address, for openai_compat only.
+    default: ""
+  bot-login:
+    description: Login that the token belongs to; found automatically if empty.
+    default: ""
+runs:
+  using: docker
+  image: Dockerfile
+  args: [action]
+  env:
+    GITHUB_TOKEN: ${{ inputs.github-token }}
+    LLM_API_KEY: ${{ inputs.llm-api-key }}
+    LLM_PROVIDER: ${{ inputs.llm-provider }}
+    LLM_MODEL: ${{ inputs.llm-model }}
+    LLM_BASE_URL: ${{ inputs.llm-base-url }}
+    BOT_LOGIN: ${{ inputs.bot-login }}

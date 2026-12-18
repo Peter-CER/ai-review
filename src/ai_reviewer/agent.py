@@ -59,6 +59,18 @@ class SubmitReview(BaseModel):
     findings: list[Finding]
 
 
+class SubmitFix(BaseModel):
+    """A fix for one review comment."""
+
+    explanation: str = Field(min_length=1, max_length=2000)
+    replacement: str | None = None
+
+
+FIX_TOOL = ToolSpec(
+    name="submit_fix",
+    description="Submit the fix. Call exactly once.",
+    input_schema=SubmitFix.model_json_schema(),
+)
 SUBMIT_TOOL = ToolSpec(
     name="submit_review",
     description="Submit the finished review. Call exactly once.",
@@ -158,6 +170,61 @@ def run_agent(
     )
 
 
+def explain(
+    pr: PullRequest,
+    files: list[FileDiff],
+    llm: LLMClient,
+    config: RepoConfig,
+    max_input_tokens: int,
+    *,
+    excerpt: str = "",
+    not_shown: Sequence[str] = (),
+) -> str:
+    """Explain the change, or the code in `excerpt`, in Markdown. All input is already redacted."""
+    system = _prompt("explain.md").substitute(language=_LANGUAGES[config.review.language])
+    room = max_input_tokens * CHARS_PER_TOKEN - len(system) - len(excerpt) - RESERVED_CHARS
+    diff, omitted = build_user_prompt(pr, files, max_chars=room, not_shown=not_shown)
+    if diff is None and not excerpt:
+        return "There is nothing to explain: no readable changes fit into the model's input."
+    prompt = "\n\n".join(part for part in (diff, excerpt) if part)
+    completion = llm.complete(system, [UserMessage(text=prompt)], [], MAX_OUTPUT_TOKENS)
+    answer = completion.text.strip() or "The model gave no answer. Please try again."
+    if missing := len(omitted) + len(not_shown):
+        answer += f"\n\n_Changed files I could not (fully) see: {missing}._"
+    return answer
+
+
+def propose_fix(
+    *,
+    comment: str,
+    path: str,
+    context: str,
+    target: str,
+    llm: LLMClient,
+    config: RepoConfig,
+) -> SubmitFix:
+    """Ask for a replacement of the `target` lines. All input is already redacted."""
+    system = _prompt("fix.md").substitute(language=_LANGUAGES[config.review.language])
+    prompt = (
+        f"# Review comment\n{comment[:MAX_BODY_CHARS]}\n\n# {path!r}\n{context}\n\n"
+        f"# Replace exactly these lines\n{target}"
+    )
+    completion = llm.complete(system, [UserMessage(text=prompt)], [FIX_TOOL], MAX_OUTPUT_TOKENS)
+    call = next((c for c in completion.tool_calls if c.name == FIX_TOOL.name), None)
+    if call is None:
+        text = completion.text.strip()[:2000]
+        return SubmitFix(explanation=text or "The model gave no answer. Please try again.")
+    try:
+        return SubmitFix.model_validate_json(call.arguments)
+    except ValidationError as exc:
+        log.warning("invalid fix: %s", describe_errors(exc))
+        return SubmitFix(explanation="The model gave no valid fix. Please try again.")
+
+
+def _prompt(name: str) -> Template:
+    return Template((package_files("ai_reviewer") / "prompts" / name).read_text(encoding="utf-8"))
+
+
 def _answer(
     call: ToolCall, problem: str, toolbox: Toolbox | None, usage: Usage, *, has_room: bool
 ) -> ToolResult:
@@ -187,11 +254,9 @@ def _used_up(usage: Usage, elapsed: float, context: int, max_input_tokens: int) 
 
 
 def build_system_prompt(config: RepoConfig, *, with_tools: bool = False) -> str:
-    prompts = package_files("ai_reviewer") / "prompts"
-    template = (prompts / "system.md").read_text(encoding="utf-8")
-    tools = (prompts / "tools.md").read_text(encoding="utf-8") if with_tools else ""
+    tools = _prompt("tools.md").template if with_tools else ""
     rules = "".join(f"- {rule}\n" for rule in config.rules)
-    return Template(template).substitute(
+    return _prompt("system.md").substitute(
         language=_LANGUAGES[config.review.language],
         strictness=_STRICTNESS[config.review.strictness],
         tools=f"\n{tools}" if tools else "",
