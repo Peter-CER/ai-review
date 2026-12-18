@@ -30,7 +30,7 @@ log = logging.getLogger(__name__)
 MAX_OUTPUT_TOKENS = 16_000
 MAX_ITERATIONS = 10
 MAX_TOOL_CALLS = 25
-MAX_REJECTED = 2  # invalid submissions or answers without any tool call
+MAX_REJECTED = 2  # in a row: invalid submissions or answers without any tool call
 # Checked between calls: a hanging call can run longer, up to its own timeout and retries.
 MAX_SECONDS = 150
 LAST_TURN_SECONDS = 40  # kept back for the final submission
@@ -39,6 +39,7 @@ MAX_BODY_CHARS = 4_000
 MAX_LISTED_FILES = 200
 # Code averages 3-4 characters per token; the low end overestimates, which is the safe side.
 CHARS_PER_TOKEN = 3
+RESULT_TOKENS = MAX_RESULT_CHARS // CHARS_PER_TOKEN  # the largest tool result
 # The tool schemas (about 3,500 characters) and a retry: the rejected answer plus the errors.
 RESERVED_CHARS = 10_000
 MAX_OMITTED_NOTE_CHARS = 1_000
@@ -80,6 +81,8 @@ def run_agent(
     whose diff is left out.
     """
     started = time.monotonic()
+    files = [file.model_copy(update={"path": redact(file.path)}) for file in files]
+    not_shown = [redact(path) for path in not_shown]
     system = build_system_prompt(config, with_tools=toolbox is not None)
     # Every turn sends the whole conversation again, so tool results need room next to the diff.
     diff_tokens = max_input_tokens // 2 if toolbox else max_input_tokens
@@ -118,9 +121,16 @@ def run_agent(
             if rejected == MAX_REJECTED:
                 break
 
-        results = [_answer(call, problem, toolbox, usage) for call in completion.tool_calls]
+        else:
+            rejected = 0
         context = max(context, completion.usage.input_tokens + completion.usage.output_tokens)
-        context += sum(len(result.content) for result in results) // CHARS_PER_TOKEN
+        results: list[ToolResult] = []
+        for call in completion.tool_calls:
+            # Per call, not per turn: one turn can ask for many files.
+            has_room = context + RESULT_TOKENS <= max_input_tokens
+            result = _answer(call, problem, toolbox, usage, has_room=has_room)
+            context += len(result.content) // CHARS_PER_TOKEN + 1
+            results.append(result)
         # An empty turn (all output spent on reasoning) is not valid input for the next call.
         if completion.text or completion.tool_calls:
             messages.append(completion.message)
@@ -148,13 +158,15 @@ def run_agent(
     )
 
 
-def _answer(call: ToolCall, problem: str, toolbox: Toolbox | None, usage: Usage) -> ToolResult:
+def _answer(
+    call: ToolCall, problem: str, toolbox: Toolbox | None, usage: Usage, *, has_room: bool
+) -> ToolResult:
     if call.name == SUBMIT_TOOL.name:
         return ToolResult(call_id=call.id, content=problem, is_error=True)
     if toolbox is None:
         return ToolResult(call_id=call.id, content="Unknown tool.", is_error=True)
-    if usage.tool_calls >= MAX_TOOL_CALLS:
-        return ToolResult(call_id=call.id, content="Tool budget used up.", is_error=True)
+    if usage.tool_calls >= MAX_TOOL_CALLS or not has_room:
+        return ToolResult(call_id=call.id, content="Not run: budget used up.", is_error=True)
     usage.tool_calls += 1
     log.info("tool %s %s", call.name, redact(call.arguments)[:200])
     return toolbox.run(call)
@@ -169,7 +181,7 @@ def _used_up(usage: Usage, elapsed: float, context: int, max_input_tokens: int) 
     if elapsed > MAX_SECONDS - LAST_TURN_SECONDS:
         return "time"
     # The next turn may add one more result of the maximum size.
-    if context + MAX_RESULT_CHARS // CHARS_PER_TOKEN > max_input_tokens:
+    if context + RESULT_TOKENS > max_input_tokens:
         return "input tokens"
     return None
 

@@ -26,6 +26,7 @@ MAX_RETRY_DELAY_S = 60.0
 MAX_TARBALL_BYTES = 50 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 500 * 1024 * 1024  # guards against a compression bomb
 MAX_TAR_MEMBERS = 100_000
+MAX_PATH_DEPTH = 100
 _ACTIONS_APP = "github-actions"
 _FAILED_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
 _IDEMPOTENT = frozenset({"GET", "HEAD"})
@@ -511,6 +512,9 @@ def _extract_tarball(archive: Path, dest: Path, max_extracted: int) -> Path:
                     raise TarballError(f"archive has more than {MAX_TAR_MEMBERS} entries")
             if any(PurePosixPath(m.name).is_absolute() for m in members):
                 raise TarballError("archive contains absolute paths")
+            if any(len(PurePosixPath(m.name).parts) > MAX_PATH_DEPTH for m in members):
+                # Extracting and deleting are recursive in the standard library.
+                raise TarballError(f"archive is nested deeper than {MAX_PATH_DEPTH} levels")
             roots = {PurePosixPath(m.name).parts[0] for m in members if m.name}
             if len(roots) != 1:
                 raise TarballError(f"archive must have one top-level directory, found {len(roots)}")

@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from ai_reviewer import search_worker
 from ai_reviewer.github import GitHubError
 from ai_reviewer.llm import ToolCall, ToolResult, ToolSpec
-from ai_reviewer.redact import redact
+from ai_reviewer.redact import redact, redact_log
 
 log = logging.getLogger(__name__)
 
@@ -75,13 +75,17 @@ class Toolbox:
 
     def run(self, call: ToolCall) -> ToolResult:
         """Run one tool call. Failures become error results, so the model can correct itself."""
+        is_error = True
         try:
             content = self._dispatch(call)
+            is_error = False
         except ValidationError as exc:
-            return ToolResult(call_id=call.id, content=describe_errors(exc), is_error=True)
+            content = describe_errors(exc)
         except ToolError as exc:
-            return ToolResult(call_id=call.id, content=str(exc), is_error=True)
-        return ToolResult(call_id=call.id, content=content)
+            content = str(exc)
+        # File names that are not UTF-8 hold lone surrogates, which can't be sent as JSON.
+        content = content.encode("utf-8", "backslashreplace").decode()
+        return ToolResult(call_id=call.id, content=content, is_error=is_error)
 
     def _dispatch(self, call: ToolCall) -> str:
         arguments = call.arguments or "{}"
@@ -121,6 +125,8 @@ class Toolbox:
         return "\n".join(out)
 
     def search(self, args: Search) -> str:
+        if args.glob and "{" in args.glob:
+            raise ToolError("Globs with braces are not supported; search once per file type.")
         try:
             re.compile(args.pattern)
         except (re.error, RecursionError, OverflowError) as exc:
@@ -131,7 +137,9 @@ class Toolbox:
         by_path: dict[str, list[int]] = {}
         for path, number in hits:
             by_path.setdefault(path, []).append(number)
-        blocks = [f"{path}\n{self._excerpt(path, numbers)}" for path, numbers in by_path.items()]
+        blocks = [
+            f"{redact(path)}\n{self._excerpt(path, numbers)}" for path, numbers in by_path.items()
+        ]
         note = f"\n[only the first {MAX_MATCHES} matches]" if len(hits) == MAX_MATCHES else ""
         return _cut("\n\n".join(blocks)) + note
 
@@ -147,7 +155,8 @@ class Toolbox:
         if not found:
             return "No test files with a matching name. Tests may still exist under another name."
         more = len(found) - MAX_TEST_FILES
-        return "\n".join(found[:MAX_TEST_FILES]) + (f"\n[and {more} more]" if more > 0 else "")
+        listed = _cut("\n".join(redact(path) for path in found[:MAX_TEST_FILES]))
+        return listed + (f"\n[and {more} more]" if more > 0 else "")
 
     def get_ci_log(self) -> str:
         try:
@@ -158,7 +167,7 @@ class Toolbox:
         if text is None:
             return "No failed CI job right now. CI may still be running: this is not a pass."
         # Timestamps cost tokens and hide `NAME=value` secrets from the line-based patterns.
-        return redact(_LOG_NOISE.sub("", text))[-MAX_RESULT_CHARS:]
+        return redact_log(_LOG_NOISE.sub("", text))[-MAX_RESULT_CHARS:]
 
     def _lines(self, path: str) -> list[str]:
         """The file's lines with secrets masked. Raises `ToolError` outside the workspace."""
@@ -248,4 +257,4 @@ def _row(number: int, line: str) -> str:
 def _cut(text: str) -> str:
     if len(text) <= MAX_RESULT_CHARS:
         return text
-    return text[:MAX_RESULT_CHARS] + "\n[cut: too long; narrow the search]"
+    return text[:MAX_RESULT_CHARS] + "\n[cut: too long]"

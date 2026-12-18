@@ -194,3 +194,23 @@ def test_invalid_submission_next_to_a_tool_call(pr: PullRequest, toolbox: Toolbo
     assert not read.is_error
     assert rejected.is_error
     assert "summary" in rejected.content
+
+
+def test_parallel_calls_stay_within_the_token_budget(pr: PullRequest, tmp_path: Path) -> None:
+    (tmp_path / "lib.py").write_text(("x" * 99 + "\n") * 400)
+    llm = FakeLLM(use_tools(*[READ] * 10), submit(VALID))
+    review = run_tools(pr, llm, Toolbox(tmp_path, lambda: None), budget=24_000)
+    assert review.complete
+    results = answers(llm, 1).results
+    assert len(results) == 10
+    assert 0 < review.usage.tool_calls < 10
+    assert "Not run" in results[-1].content
+    prompt = llm.requests[0][0]
+    assert isinstance(prompt, UserMessage)
+    sent = len(llm.systems[1]) + len(prompt.text) + sum(len(r.content) for r in results)
+    assert sent < 24_000 * agent.CHARS_PER_TOKEN
+
+
+def test_tool_use_in_between_resets_the_rejections(pr: PullRequest, toolbox: Toolbox) -> None:
+    llm = FakeLLM(TEXT_ONLY, use_tools(READ), submit("{bad"), submit(VALID))
+    assert run_tools(pr, llm, toolbox).complete

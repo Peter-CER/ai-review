@@ -56,6 +56,9 @@ Inline comments there came from the secret scan; a model finding has only been s
 - The tool list stays the same when the budget is used up; extra calls get an error result instead.
 - The diff gets at most half of the input budget when tools are available.
 - Budgets are checked between model calls, so a hanging call can overrun 150 s by its own timeout.
+- Accepted risk: `search` matches the unmasked text, so a pattern can test a guess about a masked value.
+- Redaction patterns must stay linear (possessive quantifiers) and lines are cut at 5,000 characters:
+  they run on untrusted files in the main process.
 - A failed repository download or CI log never fails the review.
 - Default provider is `gemini` (`gemini-helium`, medium reasoning): GitHub Models was retired on 2026-07-30.
   NVIDIA's free API works through `openai_compat`, but its terms allow testing only.

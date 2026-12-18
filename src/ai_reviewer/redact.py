@@ -12,18 +12,22 @@ from pydantic import BaseModel
 from ai_reviewer.diff import LineKind, parse_patch
 
 MASK = "[REDACTED]"
+# Untrusted input: the patterns are written to be linear, this bounds the damage if one is not.
+MAX_LINE_CHARS = 5_000
 
 _KEY_BEGIN = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 _KEY_END = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")
 # Base64 right after the marker, or alone (perhaps quoted) on a following line. Anything else is
 # code that merely mentions the marker.
 _KEY_INLINE = re.compile(r"(?:\\n|\s)*[A-Za-z0-9+/=]{16,}")
-_KEY_LINE = re.compile(r"^\s*[\"']?[A-Za-z0-9+/=]{16,}(?:\\n)?[\"']?[\s,+)\\]*$")
+_KEY_LINE = re.compile(r"^\s*[\"']?[A-Za-z0-9+/=]{16,}+(?:\\n)?[\"']?[\s,+)\\]*+$")
 _ARMOR_HEADER = re.compile(r"^\s*(?:[A-Z][A-Za-z-]*: .*)?$")  # or the blank line after headers
 
 _TOKENS = {
-    "AWS access key": re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
-    "GitHub token": re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
+    "AWS access key": re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    "GitHub token": re.compile(
+        r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"
+    ),
 }
 
 _NAME = r"(?:password|passwd|api[_-]?key|secret(?:[_-]?key)?|access[_-]?key|auth[_-]?token)"
@@ -31,20 +35,22 @@ _VALUE = r"([^\s\"'()\[\]{}<>;,]{8,})"
 _COMMENT = r"(\s+#.*)?\s*$"
 # password = "v", "api_key": 'v', password := "v", password => "v", password: string = "v", b"v"
 _QUOTED = re.compile(
-    rf"(?i)({_NAME}[\"']?\s*(?::\s*[\w.\[\]| ]+=|:=|=>|[:=])\s*[a-z]{{0,2}})"
+    rf"(?i)({_NAME}[\"']?\s*(?::\s*[\w.\[\]|][\w.\[\]| ]*=|:=|=>|[:=])\s*[a-z]{{0,2}})"
     r"([\"'`])((?:(?!\2)[^\\]|\\.){6,}?)\2"
 )
 _UNQUOTED = [
     # UPPER_CASE=v in .env, compose and Dockerfiles; a lower-case name only at the start of a line,
     # otherwise the keyword argument `api_key=settings.key` would match.
     re.compile(
-        rf"^(\s*(?:- |ENV |export )?\s*[A-Z0-9_]*{_NAME.upper().replace('[_-]', '_')}=)"
+        rf"^(\s*+(?:(?:- |ENV |export )\s*+)?[A-Z0-9_]*{_NAME.upper().replace('[_-]', '_')}=)"
         rf"(?!\$){_VALUE}{_COMMENT}"
     ),
     re.compile(rf"^(\w*{_NAME}=)(?!\$){_VALUE}{_COMMENT}"),
     # YAML. The value needs a digit, or type annotations such as `password: SecretStr` would match.
     re.compile(rf"(?i)^(\s*(?:- )?[\w.-]*{_NAME}:\s+)(?!\$)(?=\S*\d){_VALUE}{_COMMENT}"),
 ]
+# Anywhere in a log line: `+ export API_KEY=v`, `docker run -e API_KEY=v`, `Authorization: Bearer v`
+_IN_LOG = re.compile(rf"(?i)({_NAME}=|\bBearer )[^\s\"']{{8,}}")
 _PLACEHOLDER = re.compile(
     r"(?i)change.?me|example|placeholder|dummy|your[_-]|x{4,}|\*{3,}|\.\.\.|<|\$\{|\{|\s"
 )
@@ -64,6 +70,11 @@ def redact(text: str) -> str:
     """Mask secrets in plain text, keeping the number of lines."""
     masked, _ = _scan(text.split("\n"))
     return "\n".join(masked)
+
+
+def redact_log(text: str) -> str:
+    """Like `redact`, plus secrets in the middle of a line, such as in echoed commands."""
+    return _IN_LOG.sub(rf"\1{MASK}", redact(text))
 
 
 def redact_patch(patch: str) -> tuple[str, list[Secret]]:
@@ -110,6 +121,7 @@ def _scan(lines: list[str]) -> tuple[list[str], list[str | None]]:
     masked: list[str] = []
     kinds: list[str | None] = []
     in_key = False
+    lines = [x if len(x) <= MAX_LINE_CHARS else x[:MAX_LINE_CHARS] + "…" for x in lines]
     for i, line in enumerate(lines):
         ends = _KEY_END.search(line) is not None
         if in_key or _starts_key(lines, i):

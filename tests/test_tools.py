@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -201,7 +202,7 @@ def test_ci_log_is_cleaned_and_masked() -> None:
 
 
 def test_ci_log_keeps_the_end() -> None:
-    content = ci_log("x" * 50_000 + "the error").content
+    content = ci_log("some output\n" * 5_000 + "the error").content
     assert len(content) == tools.MAX_RESULT_CHARS
     assert content.endswith("the error")
 
@@ -229,3 +230,29 @@ def test_every_spec_can_be_called(root: Path) -> None:
     for spec in TOOL_SPECS:
         result = box.run(ToolCall(id="c", name=spec.name, arguments="{}"))
         assert result.content != "Unknown tool."
+
+
+def test_odd_file_names_can_be_sent_and_hide_tokens(root: Path) -> None:
+    Path(os.fsdecode(bytes(root / "tests") + b"/caf\xe9_test.py")).write_text("needle\n")
+    (root / "tests" / f"test_{TOKEN}.py").write_text("needle\n")
+    for result in (
+        call(root, "search", pattern="needle"),
+        call(root, "find_tests", path="caf.py"),
+        call(root, "find_tests", path="ghp_.py"),
+    ):
+        assert not result.is_error
+        result.content.encode()  # raises for lone surrogates
+        assert TOKEN not in result.content
+
+
+def test_find_tests_caps_characters(root: Path) -> None:
+    folder = root / "tests" / ("d" * 200) / ("e" * 200) / ("f" * 200)
+    folder.mkdir(parents=True)
+    for n in range(60):
+        (folder / f"test_app_{n}.py").touch()
+    content = call(root, "find_tests", path="app.py").content
+    assert len(content) < tools.MAX_RESULT_CHARS + 100
+
+
+def test_brace_glob_is_rejected(root: Path) -> None:
+    assert call(root, "search", pattern="total", glob="*.{ts,tsx}").is_error

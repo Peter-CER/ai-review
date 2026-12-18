@@ -1,7 +1,9 @@
+import time
+
 import pytest
 
 from ai_reviewer.diff import parse_patch
-from ai_reviewer.redact import MASK, Secret, redact, redact_patch
+from ai_reviewer.redact import MASK, Secret, redact, redact_log, redact_patch
 
 KEY_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
 NEW_BODY = "MIIEowIBAAKCAQEAnewnewnewnewnew1"
@@ -150,3 +152,34 @@ def test_key_marker_in_the_hunk_header() -> None:
 def test_key_cut_off_by_the_hunk_does_not_mask_the_next_hunk() -> None:
     patch = f"@@ -0,0 +1,2 @@\n+{BEGIN}\n+{KEY_BODY}\n@@ -9 +11 @@\n-a\n+b"
     assert redact_patch(patch)[0].endswith("@@ -9 +11 @@\n-a\n+b")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        " " * 1_000_000 + "x",
+        "password:" + " " * 1_000_000 + "x",
+        "password=" * 100_000,
+        "+" * 1_000_000 + "x",
+        "API_KEY=" + "a" * 1_000_000 + " x",
+    ],
+    ids=["spaces", "name and spaces", "names", "base64", "value"],
+)
+def test_hostile_lines_do_not_hang(line: str) -> None:
+    started = time.monotonic()
+    redact(f"{BEGIN}\n{line}\n" + "\n".join([line[:5_000]] * 20) + f"\n{END}")
+    redact(line)
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "+ export API_KEY=abcd1234efgh",
+        "docker run -e API_KEY=abcd1234efgh img",
+        "API_KEY=abcd1234efgh cmd run",
+        "Authorization: Bearer abcd1234efgh5678",
+    ],
+)
+def test_secrets_inside_log_lines_are_masked(line: str) -> None:
+    assert "abcd1234" not in redact_log(line)

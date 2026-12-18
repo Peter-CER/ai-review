@@ -402,8 +402,9 @@ def test_download_tarball_follows_codeload_redirect(
         [("root/a.txt", b"a"), symlink("root/abs", "/etc/passwd")],
         [("root/a.txt", b"a"), ("other/b.txt", b"b")],  # two top-level directories
         [("/etc/cron.d/evil", b"x")],  # absolute path
+        [("root/" + "a/" * 1000 + "b.txt", b"x")],
     ],
-    ids=["dotdot", "symlink-escape", "symlink-absolute", "two-roots", "absolute"],
+    ids=["dotdot", "symlink-escape", "symlink-absolute", "two-roots", "absolute", "deep"],
 )
 def test_download_tarball_rejects_unsafe_archives(
     gh: GitHubClient,
